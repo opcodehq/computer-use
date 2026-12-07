@@ -113,6 +113,7 @@ const keyNames: Record<string, string> = {
   "Control+Z": "Control_L+z",
 };
 async function dispatch(r: Record<string, any>) {
+  if (r.method === "resumeInput") return {resumed:true};
   if (r.method === "status") {
     let available = false,
       installed = false;
@@ -153,6 +154,15 @@ async function dispatch(r: Record<string, any>) {
     return (await windows())
       .filter((w) => w.pid === r.pid)
       .map((w) => ({ id: w.id, windowId: w.id, title: w.title }));
+  if (r.method === "previewFrame") {
+    const list = (await windows()).filter(w => w.pid === r.pid && w.id === r.windowId);
+    if (list.length !== 1) throw error('Watched window is gone or changed owner.', 'StaleTarget');
+    const image = await sharp(ppmToPNG(await command(['capture', String(list[0]!.id)])))
+      .resize({width:960,height:960,fit:'inside',withoutEnlargement:true})
+      .jpeg({quality:70}).toBuffer({resolveWithObject:true});
+    return {sequence:Date.now(),pid:r.pid,windowId:r.windowId,capturedAt:new Date().toISOString(),
+      frame:{data:image.data.toString('base64'),mimeType:'image/jpeg',width:image.info.width,height:image.info.height}};
+  }
   if (r.method === "snapshot") {
     current = undefined;
     semantic = undefined;

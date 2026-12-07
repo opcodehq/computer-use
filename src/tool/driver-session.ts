@@ -4,13 +4,14 @@ import { SnapshotSchema, type Event } from '../shared/contracts.js';
 
 type Preview = { send(event: Event): void; close(): Promise<void>; capture?<T>(run:()=>Promise<T>):Promise<T> };
 type Call = (method: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>;
-const writes = new Set(['execute', 'type', 'key', 'click', 'act', 'launch', 'input', 'pointer']);
+const writes = new Set(['execute', 'type', 'key', 'click', 'act', 'launch', 'input', 'pointer', 'select_text', 'scroll', 'menu', 'paste', 'batch']);
 const visible = new Set(['workflow', 'browser', 'preview', 'inspect', 'observe', 'capture', 'wait', ...writes]);
 
 /** One host-agent session owns input, refs and its display-only preview. */
 export class DriverSession {
   private preview?: Preview;
   private opened = false;
+  private nativeUsed = false;
   private paused = false;
   private busy = false;
   private needsObservation = false;
@@ -28,6 +29,7 @@ export class DriverSession {
     if (method === 'pause') { this.stop(); return { status: 'paused' }; }
     if (this.busy) throw new Error('Desktop is busy. Wait for the current call before issuing another.');
     if (method === 'resume') {
+      if(this.nativeUsed) await this.invoke('input_resume', {}, signal);
       this.paused = false; this.needsObservation = true; this.controller = new AbortController();
       this.event({ state: 'resumed', message: 'Ready for your agent. Observe before choosing the next action.' });
       return { status: 'ready', next: 'Observe fresh state before acting.' };
@@ -36,6 +38,7 @@ export class DriverSession {
     if (this.paused && mutating) throw Object.assign(new Error('Computer input is paused. Resume explicitly, then observe before acting.'), { code: 'UserStopped', delivery: 'notDispatched' });
     if (this.needsObservation && mutating && method !== 'launch' && method !== 'workflow' && !(method === 'browser' && args.operation === 'open')) throw new Error('Observe fresh state after resuming before acting.');
     this.busy = true;
+    if(!['browser','viewer','workflow','preview'].includes(method) && visible.has(method))this.nativeUsed=true;
     try {
       if (method === 'preview') { await this.preview?.close(); this.preview = undefined; this.opened = false; }
       if (args['no-preview'] === true && !this.opened) this.opened = true;

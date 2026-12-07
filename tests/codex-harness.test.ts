@@ -38,3 +38,10 @@ test("Codex bridge holds a dynamic tool RPC until upstream returns its correlate
     conversation.close();
   }
 });
+
+test('Codex bridge rejects built-in execution outside the offered capability',async()=>{
+  const conversation=new CodexConversation(new CodexClient(process.execPath,[resolve('tests/fixtures/codex-rpc.mjs'),'--forbidden-builtin']),'fixture-model');
+  try {
+    await assert.rejects(conversation.next({instructions:'Only dynamic tools',input:'Fixture',tools:[],allowedTools:[]}),/built-in tool outside/);
+  } finally {conversation.close();}
+});

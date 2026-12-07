@@ -17,6 +17,8 @@ struct SavedElement {
 }
 
 @MainActor final class Driver {
+    var windowPreview: WindowPreview?
+    func closePreview() { windowPreview?.stop(); windowPreview = nil }
     let backgroundInput = BackgroundInput()
     let visualDetector = VisualDetector()
     var visualRegions: [String: (region: VisualRegion, digest: String)] = [:]
@@ -303,6 +305,7 @@ struct SavedElement {
 
     func execute(_ request: [String: Any]) throws -> [String: Any] {
         try requireAX(); try checkGeneration(request)
+        try InputAdmission.shared.check()
         guard let action = request["action"] as? [String: Any], let kind = action["kind"] as? String else {
             throw DriverFailure(code: "InvalidRequest", message: "Missing action.")
         }
@@ -311,6 +314,10 @@ struct SavedElement {
         }
         if !foregroundAllowed && NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID {
             throw DriverFailure(code: "UserActiveInTarget", message: "The target app is currently foreground. Background automation yields to your work; retry only after you leave this app.")
+        }
+        if ["selectText", "scroll", "paste", "menu"].contains(kind) {
+            defer { generation = ""; refs.removeAll(); captureFrame = nil }
+            return try edit(action)
         }
         let result: AXError
         switch kind {
@@ -720,6 +727,7 @@ struct SavedElement {
         let releasing = kind == "keyUp" || kind == "buttonUp"
         let geometry = try desktopGeometry(request)
         if !releasing {
+            try InputAdmission.shared.check()
             guard let expected = request["expectedGeometry"] as? [String: Any], NSDictionary(dictionary: expected).isEqual(to: geometry) else {
                 throw DriverFailure(code: "stale_observation", message: "Desktop geometry changed before input.")
             }
@@ -845,6 +853,8 @@ struct SavedElement {
 
     func handle(_ request: [String: Any]) async throws -> Any {
         switch request["method"] as? String {
+        case "resumeInput": try InputAdmission.shared.resume(); return ["resumed":true]
+        case "requestInputMonitoring": return ["granted":CGRequestListenEventAccess()]
         case "desktopKeys": return desktopKeyCodes.keys.sorted()
         case "desktopLock": return try acquireDesktopBrokerLock()
         case "desktopGeometry": return try desktopGeometry(request)
@@ -854,6 +864,7 @@ struct SavedElement {
         case "desktopInput": return try desktopInput(request)
         case "installedApps": return installedApps().map { ["id": $0.id, "name": $0.name] }
         case "launchApp":
+            try InputAdmission.shared.check()
             guard let id = request["appId"] as? String, let target = installedApps().first(where: { $0.id == id }) else {
                 throw DriverFailure(code: "UnknownApp", message: "Application is not in the installed catalog.")
             }
@@ -895,7 +906,8 @@ struct SavedElement {
                     "backgroundPointerAvailable": backgroundInput.supportsPointer(),
                     "virtualCursor": virtualCursor.map { ["x": $0.x, "y": $0.y] } as Any? ?? NSNull()]
         case "status":
-            return ["accessibility": AXIsProcessTrusted(), "screenRecording": CGPreflightScreenCaptureAccess(), "platform": "macOS", "visual": ["ocr": true, "modelInstalled": FileManager.default.fileExists(atPath: VisualDetector.defaultModelPath), "modelPath": VisualDetector.defaultModelPath]]
+            _ = InputAdmission.shared
+            return ["inputMonitoring": CGPreflightListenEventAccess(), "inputListener": InputAdmission.shared.status["inputMonitoring"] ?? false, "inputPaused": InputAdmission.shared.status["inputPaused"] ?? false, "accessibility": AXIsProcessTrusted(), "screenRecording": CGPreflightScreenCaptureAccess(), "platform": "macOS", "visual": ["ocr": true, "modelInstalled": FileManager.default.fileExists(atPath: VisualDetector.defaultModelPath), "modelPath": VisualDetector.defaultModelPath]]
         case "requestAccessibility":
             let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
             return ["granted": AXIsProcessTrustedWithOptions(options)]
@@ -921,6 +933,27 @@ struct SavedElement {
             try await Task.sleep(nanoseconds: 150_000_000)
             return result
         case "screenshot": return try await screenshot(request)
+        case "previewFrame":
+            guard CGPreflightScreenCaptureAccess() else {
+                throw DriverFailure(code: "ScreenRecordingDenied", message: "Enable Screen Recording for Opcode to watch this window.")
+            }
+            guard let pid = request["pid"] as? Int, pid > 0,
+                  let id = request["windowId"] as? Int, id > 0 else {
+                throw DriverFailure(code: "InvalidRequest", message: "Preview requires an exact PID and window ID.")
+            }
+            var after = request["after"] as? Int ?? 0
+            if windowPreview?.active != true || windowPreview?.pid != pid_t(pid) || windowPreview?.windowID != CGWindowID(id) {
+                closePreview()
+                let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+                guard let window = content.windows.first(where: { $0.windowID == CGWindowID(id) && $0.owningApplication?.processID == pid_t(pid) }) else {
+                    throw DriverFailure(code: "StaleTarget", message: "The watched window no longer belongs to this app.")
+                }
+                let preview = WindowPreview(window: window)
+                try await preview.start(window: window)
+                windowPreview = preview; after = 0
+            }
+            return try await windowPreview!.next(after: after)
+        case "previewStop": closePreview(); return ["stopped": true]
         case "cancel": generation = ""; refs.removeAll(); captureFrame = nil; return ["cancelled": true]
         default: throw DriverFailure(code: "InvalidRequest", message: "Unknown method.")
         }

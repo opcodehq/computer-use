@@ -7,6 +7,10 @@ for await (const line of createInterface({ input: process.stdin })) {
     send({ id: r.id, result: { thread: { id: "fixture-thread" } } });
   if (r.method === "turn/start") {
     send({ id: r.id, result: { turn: { id: "turn" } } });
+    if(process.argv.includes('--forbidden-builtin')){
+      send({method:'item/started',params:{threadId:'fixture-thread',item:{type:'commandExecution'}}});
+      continue;
+    }
     send({
       id: 99,
       method: "item/tool/call",

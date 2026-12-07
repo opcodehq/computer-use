@@ -1,3 +1,4 @@
+import {pastePayload} from './native-editing.js';
 import { writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { addVisualObservation, visualCandidates, VisualSchema } from '../vision/observation.js';
@@ -45,7 +46,54 @@ export class DesktopTool {
       return {snapshot,image:capture.base64};
     }catch{return undefined;}
   }
+  private batchBusy = false;
   async call(name: string, input: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+    if(this.batchBusy)throw new Error('A declared batch is still running.');
+    if(name!=='batch')return this.callOne(name,input,signal);
+    const steps=input.steps;
+    const before=this.latest;
+    if(!before||before.id!==input.snapshotId||!Array.isArray(steps)||steps.length<1||steps.length>8)
+      throw new Error('Batch requires a fresh snapshot and one to eight declared steps.');
+    const allowed=new Set(['execute','click','type','key','pointer','select_text','scroll','menu','paste']);
+    for(const step of steps) {
+      if(!step||typeof step!=='object'||!allowed.has(step.tool)||typeof step.ref!=='string'||!before.nodes.some(n=>n.ref===step.ref))
+        throw new Error('Every batch step must identify a supported tool and an initial observed ref.');
+      if(step.tool==='paste')await pastePayload(step);
+      if(step.targetRef!==undefined&&!before.nodes.some(n=>n.ref===step.targetRef))
+        throw new Error('Every batch destination must identify an initial observed ref.');
+    }
+    this.batchBusy=true;
+    const results:unknown[]=[];
+    try {
+      for(const step of steps) {
+        signal?.throwIfAborted();
+        const original=before.nodes.find(n=>n.ref===step.ref)!;
+        const current=this.latest;
+        if(!current||current.pid!==before.pid||current.windowId!==before.windowId)
+          throw new Error('Batch target changed; observe before continuing.');
+        const matches=current.nodes.filter(n=>n.role===original.role&&n.name===original.name&&n.enabled&&n.value!=='[secure]');
+        const target=current.id===before.id?original:matches.length===1?matches[0]:undefined;
+        if(!target)throw new Error('A batch target became ambiguous or disappeared. No remaining steps were sent.');
+        let targetRef: string|undefined;
+        if(step.targetRef!==undefined) {
+          const destination=before.nodes.find(n=>n.ref===step.targetRef)!;
+          const candidates=current.nodes.filter(n=>n.role===destination.role&&n.name===destination.name&&n.enabled&&n.value!=='[secure]');
+          targetRef=current.id===before.id?destination.ref:candidates.length===1?candidates[0].ref:undefined;
+          if(!targetRef)throw new Error('A batch destination became ambiguous or disappeared. No remaining steps were sent.');
+        }
+        const result=await this.callOne(step.tool,{...step,...(targetRef?{targetRef}:{}),app:input.app,snapshotId:current.id,ref:target.ref},signal) as Record<string,unknown>;
+        results.push(result);
+        if(result.status==='outcomeUnknown'||result.status==='recoveryRequired'||!result.snapshot)
+          return {status:'stopped',completed:results.length,remaining:steps.length-results.length,steps:results};
+      }
+      return {status:'dispatchedUnverified',completed:results.length,steps:results,snapshot:this.latest};
+    } catch(error) {
+      signal?.throwIfAborted();
+      return {status:'stopped',completed:results.length,remaining:steps.length-results.length,
+        error:error instanceof Error?error.message:'Batch stopped',steps:results,next:'Observe current state. Never replay the batch.'};
+    } finally {this.batchBusy=false;}
+  }
+  private async callOne(name: string, input: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
     if (this.busy) throw new Error('Desktop is busy. Wait for the current call before issuing another.');
     this.busy = true;
     const startedAt = performance.now();
@@ -64,6 +112,16 @@ export class DesktopTool {
         if (typeof input.imagePath !== 'string' || !input.imagePath) throw new Error('Supply imagePath on this Mac.');
         return Schema.decodeUnknownSync(VisualSchema)(await request('detectImage', { imagePath: input.imagePath, modelPath: input.modelPath, overlay: input.overlay === true }));
       }
+      if (name === 'preview_frame') {
+        if (typeof input.app !== 'string' || !Number.isSafeInteger(input.windowId) || Number(input.windowId) <= 0)
+          throw new Error('Preview requires an exact app and windowId.');
+        const apps = await request('apps') as {pid:number;name:string}[];
+        const matches = apps.filter(app => String(app.pid) === input.app || app.name.toLowerCase() === String(input.app).toLowerCase());
+        if (matches.length !== 1 || (process.env.JEV_ALLOWED_APP && matches[0]!.name !== process.env.JEV_ALLOWED_APP))
+          throw new Error('Preview app is unavailable or outside the session scope.');
+        const frame = await request('previewFrame', {pid:matches[0]!.pid,windowId:input.windowId,after:input.after ?? 0});
+        return frame;
+      }
       if (name === 'status') return { interactionMode: this.interactionMode, permissions: await request('status'), typesafeConfigured: Boolean(process.env.TYPESAFE_API_KEY) };
       if (name === 'apps') return await request('apps');
       if (name === 'installed_apps') return await request('installedApps');
@@ -77,10 +135,13 @@ export class DesktopTool {
         const launch = await request('launchApp', { appId: matches[0]!.id });
         return { status: (launch as { ready?: boolean })?.ready === false ? 'launching' : 'launched', app: matches[0], launch, next: 'List windows and observe; launch alone does not verify a usable window.' };
       }
+      if (name === 'input_resume') return await request('resumeInput');
+      if (name === 'input-permission') return await request('requestInputMonitoring');
       if (name === 'permission') return await request('requestAccessibility');
       if (name === 'capture-permission') return await request('requestScreenRecording');
-      if (!['capture', 'observe', 'wait', 'windows', 'act', 'execute', 'key', 'click', 'type', 'input', 'pointer'].includes(name)) throw new Error(`Unknown command: ${name}`);
+      if (!['capture', 'observe', 'wait', 'windows', 'act', 'execute', 'key', 'click', 'type', 'input', 'pointer', 'select_text', 'scroll', 'menu', 'paste'].includes(name)) throw new Error(`Unknown command: ${name}`);
       const args = Schema.decodeUnknownSync(Schema.Struct({
+        start: Schema.optional(Schema.Number), length: Schema.optional(Schema.Number), direction: Schema.optional(Schema.String), imagePath: Schema.optional(Schema.String), filePath: Schema.optional(Schema.String),
         gesture: Schema.optional(Schema.Literals(['doubleClick','rightClick','hover','drag'])), targetRef: Schema.optional(Schema.String),
         outputPath: Schema.optional(Schema.String), action: Schema.optional(Schema.Unknown),
         candidateRefs: Schema.optional(Schema.Array(Schema.String)), expectedOutput: Schema.optional(Schema.String),
@@ -161,12 +222,28 @@ export class DesktopTool {
         } while (performance.now() < until);
         return { status: 'notObserved', dispatched: false, message: 'Expected text was not observed; this does not prove absence in a partial tree.', snapshot: snapshot! };
       }
-      const usesRefs = ['execute', 'key', 'click', 'type', 'input', 'pointer'].includes(name) || args.candidateRefs !== undefined;
+      const usesRefs = ['execute', 'key', 'click', 'type', 'input', 'pointer', 'select_text', 'scroll', 'menu', 'paste'].includes(name) || args.candidateRefs !== undefined;
       const before = usesRefs ? this.latest : await observe();
       if (!before || before.pid !== pid || (args.windowId !== undefined && before.windowId !== args.windowId) || (usesRefs && before.id !== args.snapshotId)) throw new Error('Stale snapshot. Observe this app again before executing an exact ref.');
       const scope = JSON.stringify([before.pid, before.windowId, before.title]);
       if (scope !== this.historyScope) { this.history = []; this.historyScope = scope; }
       if (name === 'observe') return input.includeImage === true && observationImage ? { snapshot: before, image: { base64: observationImage } } : before;
+      if (['select_text','scroll','menu','paste'].includes(name)) {
+        const node = before.nodes.find(n=>n.ref===args.ref && n.enabled && n.value!=='[secure]' && n.role!=='AXSecureTextField');
+        if(!node || before.source!=='ax')throw new Error('Native editing requires a fresh non-secure accessibility control.');
+        const kind = name==='select_text' ? 'selectText' : name;
+        if(name==='select_text' && (![args.start,args.length].every(x=>Number.isSafeInteger(x)&&Number(x)>=0)))
+          throw new Error('Selection requires non-negative integer start and length.');
+        if(name==='scroll'&&!['up','down','left','right'].includes(args.direction??''))throw new Error('Invalid scroll direction.');
+        const payload = name==='paste' ? await pastePayload(input) : undefined;
+        this.latest=undefined;
+        this.progress('acting',undefined,before);
+        const result=await request('execute',{snapshotId:before.id,action:{kind,ref:node.ref,
+          ...(name==='select_text'?{start:args.start,length:args.length}:{}),
+          ...(name==='scroll'?{direction:args.direction}:{}),...(payload?{payload}:{})}});
+        this.progress('observing');
+        return {status:'dispatchedUnverified',result,snapshot:await observe()};
+      }
       if (name === 'pointer') {
         const node=before.nodes.find(n=>n.ref===args.ref && n.enabled && n.value!=='[secure]' && n.frame);
         const destination=before.nodes.find(n=>n.ref===args.targetRef && n.enabled && n.value!=='[secure]' && n.frame);

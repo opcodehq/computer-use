@@ -2,6 +2,7 @@
 #include <X11/Xutil.h>
 #include <X11/Xatom.h>
 #include <X11/keysym.h>
+#include <X11/XKBlib.h>
 #include <X11/extensions/XTest.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,6 +37,31 @@ static int first=1;
 static void list(Window w,int depth) {if(depth>3)return;Window root,parent,*children=NULL;unsigned n=0;XWindowAttributes a;if(!XGetWindowAttributes(d,w,&a))return;unsigned long pid=prop(w,"_NET_WM_PID");if(pid&&a.map_state==IsViewable&&a.width>20&&a.height>20){char *name=NULL;Atom nameType;int nameFormat;unsigned long nameLength,nameLeft;unsigned char *utf8Name=NULL;
 if(XGetWindowProperty(d,w,XInternAtom(d,"_NET_WM_NAME",False),0,1024,False,XInternAtom(d,"UTF8_STRING",False),&nameType,&nameFormat,&nameLength,&nameLeft,&utf8Name)==Success&&utf8Name&&nameFormat==8){name=strndup((char*)utf8Name,nameLength);XFree(utf8Name);}else{if(utf8Name)XFree(utf8Name);XFetchName(d,w,&name);}Window child;int x,y;XTranslateCoordinates(d,w,DefaultRootWindow(d),0,0,&x,&y,&child);if(!first)putchar(',');first=0;printf("{\"id\":%lu,\"pid\":%lu,\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d,\"title\":",w,pid,x,y,a.width,a.height);quote(name?name:"");puts("}");if(name)XFree(name);return;}if(XQueryTree(d,w,&root,&parent,&children,&n)){for(unsigned i=0;i<n;i++)list(children[i],depth+1);if(children)XFree(children);}}
 static void key(KeySym sym,int down) {KeyCode code=XKeysymToKeycode(d,sym);if(!code){fprintf(stderr,"Unsupported keysym\n");exit(2);}XTestFakeKeyEvent(d,code,down,CurrentTime);heldKeys[code]=down;}
+/* Preflight every character before dispatch. Short printable text must also
+   work in controls (for example date segments) which do not accept paste.
+   Unsupported layouts/text retain the clipboard route; never fall back after
+   sending even one keyboard event. */
+static int typePrintable(const char *text) {
+ size_t length=strlen(text);if(!length||length>256)return 0;
+ XkbStateRec state;if(XkbGetState(d,XkbUseCoreKbd,&state)!=Success||state.mods||state.locked_mods)return 0;
+ KeyCode codes[256],shift=XKeysymToKeycode(d,XK_Shift_L);unsigned char shifted[256];
+ if(!shift)return 0;
+ for(size_t i=0;i<length;i++){
+  unsigned char ch=(unsigned char)text[i];if(ch<32||ch>126)return 0;
+  codes[i]=XKeysymToKeycode(d,(KeySym)ch);if(!codes[i])return 0;
+  if(XkbKeycodeToKeysym(d,codes[i],state.group,0)==(KeySym)ch)shifted[i]=0;
+  else if(XkbKeycodeToKeysym(d,codes[i],state.group,1)==(KeySym)ch)shifted[i]=1;
+  else return 0;
+ }
+ for(size_t i=0;i<length&&!cancelled;i++){
+  if(shifted[i]){XTestFakeKeyEvent(d,shift,True,CurrentTime);heldKeys[shift]=1;}
+  XTestFakeKeyEvent(d,codes[i],True,CurrentTime);heldKeys[codes[i]]=1;
+  XTestFakeKeyEvent(d,codes[i],False,CurrentTime);heldKeys[codes[i]]=0;
+  if(shifted[i]){XTestFakeKeyEvent(d,shift,False,CurrentTime);heldKeys[shift]=0;}
+  XSync(d,False);usleep(2000);
+ }
+ return 1;
+}
 static void stroke(const char *spec) {char copy[128];if(strlen(spec)>=sizeof(copy))exit(2);strcpy(copy,spec);KeySym modifiers[8];int n=0;char *save,*part=strtok_r(copy,"+",&save);while(part){char *next=strtok_r(NULL,"+",&save);KeySym sym=XStringToKeysym(part);if(sym==NoSymbol)exit(2);if(next){if(n==8)exit(2);modifiers[n++]=sym;key(sym,True);}else{key(sym,True);key(sym,False);}part=next;}while(n)key(modifiers[--n],False);XSync(d,False);}
 
 static int background;
@@ -119,12 +145,19 @@ static int dispatch(int argc,char **argv){first=1;
    if(!strcmp(argv[1],"drag")){if(argc!=7)return 2;tx=atoi(argv[5]);ty=atoi(argv[6]);}
    if(x<0||y<0||x>=a.width||y>=a.height||tx<0||ty<0||tx>=a.width||ty>=a.height)return 2;
    move(w,x,y,0);XSync(d,False);
+   if(!strcmp(argv[1],"drag"))usleep(50000);
    if(strcmp(argv[1],"hover")){
      int number=!strcmp(argv[1],"rightClick")?3:1;
      int repeats=!strcmp(argv[1],"doubleClick")?2:1;
      for(int i=0;i<repeats&&!cancelled;i++){
        button(w,x,y,number,True,0);
-       if(!strcmp(argv[1],"drag"))for(int step=1;step<=24&&!cancelled;step++){move(w,x+(tx-x)*step/24,y+(ty-y)*step/24,Button1Mask);XSync(d,False);usleep(12000);}
+       if(!strcmp(argv[1],"drag")){
+         XSync(d,False);usleep(150000);
+         /* Native toolkit drag-and-drop needs time to enter its drag loop and
+            negotiate the final target before button release. */
+         for(int step=1;step<=24&&!cancelled;step++){move(w,x+(tx-x)*step/24,y+(ty-y)*step/24,Button1Mask);XSync(d,False);usleep(80000);}
+         if(!cancelled)usleep(250000);
+       }
        button(w,tx,ty,number,False,number==1?Button1Mask:Button3Mask);XSync(d,False);
        if(repeats>1)usleep(70000);
      }
@@ -137,6 +170,7 @@ static int dispatch(int argc,char **argv){first=1;
  else if((!strcmp(argv[1],"scroll")||!strcmp(argv[1],"scrollX"))&&argc==4){if(background)return 2;int amount=atoi(argv[3]);if(amount < -30||amount>30)return 2;for(int i=0;i<abs(amount)&&!cancelled;i++){XTestFakeButtonEvent(d,!strcmp(argv[1],"scrollX")?(amount>0?7:6):(amount>0?5:4),True,CurrentTime);XTestFakeButtonEvent(d,!strcmp(argv[1],"scrollX")?(amount>0?7:6):(amount>0?5:4),False,CurrentTime);}}
  else if(!strcmp(argv[1],"type")&&(argc==4||argc==5)){
    if(background)return 2;
+   if(typePrintable(argv[3])){XSync(d,False);return cancelled?3:0;}
    if(!clipboardOwner)clipboardOwner=XCreateSimpleWindow(d,DefaultRootWindow(d),0,0,1,1,0,0,0);
    free(clipboardText);clipboardText=strdup(argv[3]);if(!clipboardText)return 2;clipboardDelivered=0;
    Atom clipboard=XInternAtom(d,"CLIPBOARD",False);XSetSelectionOwner(d,clipboard,clipboardOwner,CurrentTime);

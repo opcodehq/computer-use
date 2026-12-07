@@ -20,8 +20,8 @@ await writeFile(
 execFileSync("cc", [join(dir, "keys.c"), "-lX11", "-o", join(dir, "keys")]);
 const xvfb = spawn(
   process.env.TEST_XVFB ?? "Xvfb",
-  ["-displayfd", "3", "-screen", "0", "1280x900x24", "-nolisten", "tcp"],
-  { stdio: ["ignore", "ignore", "pipe", "pipe"] },
+  ["-displayfd", "1", "-screen", "0", "1280x900x24", "-nolisten", "tcp"],
+  { stdio: ["ignore", "pipe", "pipe"] },
 );
 let session, app;
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -30,7 +30,7 @@ try {
     let s = "";
     const t = setTimeout(() => j(Error("Display deadline")), 5000);
     xvfb.once("error", j);
-    xvfb.stdio[3].on("data", (b) => {
+    xvfb.stdout.on("data", (b) => {
       s += b;
       if (s.includes("\n")) {
         clearTimeout(t);
@@ -45,7 +45,7 @@ try {
   });
   let log = "";
   app.stdout.on("data", (b) => (log += b));
-  session = new X11Session(resolve("native/linux/build/cu-x11"), env);
+  session = new X11Session(resolve(process.env.TEST_X11_HELPER??"native/linux/build/cu-x11"), env);
   let windows = [];
   for (let i = 0; i < 100; i++) {
     windows = JSON.parse((await session.request(["list"])).toString());
@@ -68,6 +68,16 @@ try {
   for (let i = 0; i < 100 && !log.includes("Unicode hello 🦊 café"); i++)
     await wait(10);
   assert.ok(log.includes("Unicode hello 🦊 café"), log);
+  const beforeKeys=log.length;
+  const printable='AZaz09 !@#[]';
+  await session.request(["type",id,printable,"Control_L+v"]);
+  for(let i=0;i<100;i++) {
+    const typed=[...log.slice(beforeKeys).matchAll(/^typed (\d+)$/gm)].map(m=>String.fromCharCode(Number(m[1]))).join('');
+    if(typed===printable)break;
+    await wait(10);
+  }
+  assert.equal([...log.slice(beforeKeys).matchAll(/^typed (\d+)$/gm)].map(m=>String.fromCharCode(Number(m[1]))).join(''),printable);
+  assert.ok(!log.slice(beforeKeys).includes('text '),'Printable text should not request clipboard contents');
   await session.request(["keyDown", "root", "Shift_L"]);
   let down = false;
   try {
@@ -86,6 +96,7 @@ try {
       status: "passed",
       frameSampleParity: true,
       unicodeClipboard: true,
+      printableKeyboard: true,
       heldKeyReleaseOnDisconnect: true,
       noAutomaticReplay: true,
     }),

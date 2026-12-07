@@ -108,6 +108,7 @@ export class BrowserTools {
   private dialogWake?: () => void;
   private artifactDir = "";
   private busy = false;
+  private closing?: Promise<void>;
   activity?: (message: string, pointer?: { x: number; y: number }) => void;
   constructor(
     private readonly launch: {
@@ -115,6 +116,7 @@ export class BrowserTools {
       headless?: boolean;
       args?: string[];
     } = {},
+    private readonly actionTimeoutMs?: number,
   ) {}
   private pageId(page: Page) {
     return [...this.pages].find(([, p]) => p === page)?.[0];
@@ -215,10 +217,13 @@ export class BrowserTools {
         const nodes = elements.map(el => {
           const input = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement;
           const secure = el instanceof HTMLInputElement && el.type === 'password';
+          const href = el instanceof HTMLAnchorElement ? el.href : undefined;
           const rect = el.getBoundingClientRect();
           return { role: el.getAttribute('role') ?? el.tagName.toLowerCase(),
             name: (el.getAttribute('aria-label') ?? el.getAttribute('placeholder') ?? el.textContent ?? '').slice(0, 1500),
             value: secure ? '[secure]' : input ? el.value.slice(0, 2000) : (el.textContent ?? '').trim().slice(0, 2000), secure,
+            href: href && href.length <= 16000 ? href : undefined,
+            hrefUnavailable: href && href.length > 16000 ? 'exceeds-length-limit' : undefined,
             visible: rect.width > 0 && rect.height > 0 && el.checkVisibility({opacityProperty:true,visibilityProperty:true}), type: el.getAttribute('type'),
             enabled: !el.matches(':disabled') && el.getAttribute('aria-disabled') !== 'true',
             bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } };
@@ -319,6 +324,7 @@ export class BrowserTools {
       await chmod(this.artifactDir, 0o700);
       this.attached = connection;
       this.context = contexts[0]!;
+      if(this.actionTimeoutMs!==undefined)this.context.setDefaultTimeout(this.actionTimeoutMs);
       this.pageListener = page => this.register(page);
       this.context.on("page", this.pageListener);
       for (const page of this.context.pages()) this.register(page);
@@ -357,6 +363,7 @@ export class BrowserTools {
             acceptDownloads: true,
             viewport: { width: 1200, height: 800 },
           });
+          if(this.actionTimeoutMs!==undefined)this.context.setDefaultTimeout(this.actionTimeoutMs);
         } catch (error) {
           await browser.close();
           throw error;
@@ -764,6 +771,11 @@ export class BrowserTools {
     return { status: "dispatchedUnverified" };
   }
   async close() {
+    if(this.closing)return this.closing;
+    const closing=this.closeSession();this.closing=closing;
+    try {await closing;} finally {if(this.closing===closing)this.closing=undefined;}
+  }
+  private async closeSession() {
     this.invalidate();
     this.pending = undefined;
     if (!this.attached) for (const { dialog } of this.dialogs.values())
