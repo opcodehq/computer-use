@@ -125,12 +125,22 @@ export class CodexConversation {
   };
   private failed?: Error;
   private allowed?: Set<string>;
+  private itemTypes:Record<string,number>={};
+  audit() {return {policy:'dynamic-tools-only-v2',itemTypes:{...this.itemTypes}};}
   constructor(
     private client: CodexClient,
     private model: string,
   ) {
-    client.onClose = () => this.fail(new Error("Codex connection closed."));
+    client.onClose = () => {if(!this.failed)this.fail(new Error("Codex connection closed."));};
     client.onEvent = (event) => {
+      if(event.params?.threadId===this.thread&&['item/started','item/completed'].includes(event.method??'')) {
+        const type=event.params.item?.type;
+        if(typeof type==='string'&&event.method==='item/started')this.itemTypes[type]=(this.itemTypes[type]??0)+1;
+        if(['commandExecution','fileChange','webSearch','imageGeneration','mcpToolCall','browserUse','computerUse','collabAgentToolCall'].includes(type)) {
+          this.fail(new Error('Harness attempted a built-in tool outside its dynamic capability: '+type));
+          this.client.close();return;
+        }
+      }
       if (event.method === "item/tool/call" && event.id !== undefined) {
         const p = event.params;
         if (this.allowed && !this.allowed.has(p.tool)) {
@@ -194,11 +204,13 @@ export class CodexConversation {
   async next(request: {
     instructions: string;
     input: string;
+    images?: string[];
+    imagePaths?: string[];
     tools: HarnessTool[];
     effort?: string;
     outputSchema?: unknown;
     allowedTools?: string[];
-    results?: { id: string; output: string }[];
+    results?: { id: string; output: string; images?: string[] }[];
     signal?: AbortSignal;
   }) {
     request.signal?.throwIfAborted();
@@ -220,7 +232,17 @@ export class CodexConversation {
         baseInstructions: request.instructions,
         config: {
           "features.shell_tool": false,
+          "features.unified_exec": false,
           "features.apply_patch_tool": false,
+          "features.browser_use": false,
+          "features.browser_use_external": false,
+          "features.in_app_browser": false,
+          "features.apps": false,
+          "features.multi_agent": false,
+          "features.multi_agent_v2": false,
+          "features.image_generation": false,
+          "features.view_image": false,
+          "web_search": "disabled",
         },
         dynamicTools: request.tools.map((t) => ({
           type: "function",
@@ -248,7 +270,7 @@ export class CodexConversation {
           throw new Error("Harness compatibility: unknown tool result ID.");
         this.client.reply(rpcId, {
           success: true,
-          contentItems: [{ type: "inputText", text: result.output }],
+          contentItems: [{ type: "inputText", text: result.output }, ...(result.images ?? []).map(imageUrl => ({type:"inputImage",imageUrl}))],
         });
         this.waiting.delete(result.id);
       }
@@ -259,7 +281,7 @@ export class CodexConversation {
           );
         await this.client.request("turn/start", {
           threadId: this.thread,
-          input: [{ type: "text", text: request.input, text_elements: [] }],
+          input: [{ type: "text", text: request.input, text_elements: [] }, ...(request.images ?? []).map(url=>({type:"image",url})), ...(request.imagePaths ?? []).map(path=>({type:"localImage",path}))],
           effort: request.effort ?? "medium",
           outputSchema: request.outputSchema,
         });

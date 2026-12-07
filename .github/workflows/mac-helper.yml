@@ -1,5 +1,7 @@
 name: Verify Mac helper
 on:
+  pull_request:
+    paths: ['native/macos/**', 'src/macos/**', 'scripts/**', 'package.json', 'bun.lock', '.github/workflows/mac-helper.yml']
   push:
     branches: [main]
     paths: ['native/macos/**', 'src/macos/**', 'src/linux/vision.ts', 'scripts/**', 'package.json', 'bun.lock', '.github/workflows/mac-helper.yml']

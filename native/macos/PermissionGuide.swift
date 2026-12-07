@@ -49,7 +49,8 @@ final class PermissionGuide: NSObject, NSApplicationDelegate {
     let args = CommandLine.arguments
     var appURL: URL { URL(fileURLWithPath: args.count > 1 ? args[1] : "") }
     var capture: Bool { args.count < 3 || args[2] == "screenRecording" }
-    var permissionName: String { capture ? "Screen Recording" : "Accessibility" }
+    var monitoring: Bool { args.count > 2 && args[2] == "inputMonitoring" }
+    var permissionName: String { monitoring ? "Input Monitoring" : capture ? "Screen Recording" : "Accessibility" }
     var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
     let arrow = NSImageView()
     let instruction = NSTextField(labelWithString: "")
@@ -147,7 +148,7 @@ final class PermissionGuide: NSObject, NSApplicationDelegate {
                 guard let data = line.data(using: .utf8), let status = (try? JSONSerialization.jsonObject(with: data)) as? [String: Bool] else { continue }
                 DispatchQueue.main.async {
                     guard let self = self else { return }
-                    self.update(granted: status[self.capture ? "screenRecording" : "accessibility"] == true)
+                    self.update(granted: status[self.monitoring ? "inputMonitoring" : self.capture ? "screenRecording" : "accessibility"] == true)
                 }
             }
             DispatchQueue.main.async { NSApp.terminate(nil) }
@@ -196,7 +197,7 @@ final class PermissionGuide: NSObject, NSApplicationDelegate {
     }
 
     @objc func openSettings() {
-        let pane = capture ? "Privacy_ScreenCapture" : "Privacy_Accessibility"
+        let pane = monitoring ? "Privacy_ListenEvent" : capture ? "Privacy_ScreenCapture" : "Privacy_Accessibility"
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?" + pane) { NSWorkspace.shared.open(url) }
     }
 }

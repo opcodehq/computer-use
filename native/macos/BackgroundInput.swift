@@ -54,13 +54,44 @@ final class BackgroundInput {
         symbol(sky, "CGEventSetWindowLocation", LocalPointFunction.self) != nil &&
         symbol(sky, "SLEventSetIntegerValueField", FieldFunction.self) != nil
     }
+    /// Key/button releases survive cancellation; an interrupted partial sequence
+    /// is reported as uncertain rather than retried through another actuator.
+    private func postEvents(_ events: [CGEvent], pid: pid_t, post: PostFunction, spacing: Double, delays: [Double]? = nil) throws {
+        var held: [String: CGEvent] = [:]
+        var sent = false
+        defer { for release in held.values { post(pid, release) } }
+        do {
+            for (index, event) in events.enumerated() {
+                try InputAdmission.shared.check()
+                InputAdmission.shared.tag(event)
+                let key: String?
+                switch event.type {
+                case .keyDown, .keyUp: key = "key:\(event.getIntegerValueField(.keyboardEventKeycode))"
+                case .leftMouseDown, .leftMouseUp: key = "left"
+                case .rightMouseDown, .rightMouseUp: key = "right"
+                default: key = nil
+                }
+                if let key {
+                    if [.keyDown, .leftMouseDown, .rightMouseDown].contains(event.type) {
+                        let releaseType: CGEventType = event.type == .keyDown ? .keyUp : event.type == .leftMouseDown ? .leftMouseUp : .rightMouseUp
+                        if let release = events.dropFirst(index + 1).first(where: { $0.type == releaseType }) { held[key] = release }
+                    } else { held.removeValue(forKey: key) }
+                }
+                post(pid, event); sent = true
+                if index < events.count - 1 { Thread.sleep(forTimeInterval: delays?[index] ?? spacing) }
+            }
+        } catch {
+            if sent { throw DriverFailure(code: "InputInterrupted", message: "Input was interrupted after dispatch; held input was released. Observe before another action.", delivery: "dispatchedUnverified") }
+            throw error
+        }
+    }
     func keyboard(pid: pid_t, windowID: CGWindowID, key: String?, text: String?) throws {
         guard let post = symbol(sky, "SLEventPostToPid", PostFunction.self),
               let field = symbol(sky, "SLEventSetIntegerValueField", FieldFunction.self),
               let window = windowInfo(windowID), window[kCGWindowOwnerPID as String] as? Int == Int(pid) else {
             throw DriverFailure(code: "BackgroundUnavailable", message: "Background keyboard transport or exact window ownership unavailable.")
         }
-        let keys: [String: CGKeyCode] = ["Enter":36,"Tab":48,"Shift+Tab":48,"Option+Tab":48,"Option+Shift+Tab":48,"Escape":53,"Space":49,"Backspace":51,"ArrowLeft":123,"ArrowRight":124,"ArrowDown":125,"ArrowUp":126,"Meta+A":0,"Home":115,"End":119,"PageUp":116,"PageDown":121]
+        let keys: [String: CGKeyCode] = ["Enter":36,"Tab":48,"Shift+Tab":48,"Option+Tab":48,"Option+Shift+Tab":48,"Escape":53,"Space":49,"Backspace":51,"ArrowLeft":123,"ArrowRight":124,"ArrowDown":125,"ArrowUp":126,"Meta+A":0,"Meta+V":9,"Home":115,"End":119,"PageUp":116,"PageDown":121]
         var payloads: [(CGKeyCode, String?, CGEventFlags)] = []
         if let text {
             guard !text.isEmpty, text.utf8.count <= 16000 else { throw DriverFailure(code: "InvalidRequest", message: "Text must contain 1–16000 UTF-8 bytes.") }
@@ -72,7 +103,7 @@ final class BackgroundInput {
             }
             if !chunk.isEmpty { payloads.append((0, chunk, [])) }
         } else if let key, let code = keys[key] {
-            payloads.append((code, nil, key == "Meta+A" ? .maskCommand : key == "Shift+Tab" ? .maskShift : key == "Option+Tab" ? .maskAlternate : key == "Option+Shift+Tab" ? [.maskAlternate, .maskShift] : []))
+            payloads.append((code, nil, ["Meta+A", "Meta+V"].contains(key) ? .maskCommand : key == "Shift+Tab" ? .maskShift : key == "Option+Tab" ? .maskAlternate : key == "Option+Shift+Tab" ? [.maskAlternate, .maskShift] : []))
         } else { throw DriverFailure(code: "InvalidRequest", message: "Unsupported background key.") }
         let source = CGEventSource(stateID: .privateState)
         let events = try payloads.flatMap { code, text, flags -> [CGEvent] in
@@ -84,7 +115,7 @@ final class BackgroundInput {
                 return event
             }
         }
-        for event in events { post(pid, event); Thread.sleep(forTimeInterval: 0.008) }
+        try postEvents(events, pid: pid, post: post, spacing: 0.008)
     }
     func click(pid: pid_t, windowID: CGWindowID, frame: CGRect, point: CGPoint, chromium: Bool = false) throws {
         guard let post = symbol(sky, "SLEventPostToPid", PostFunction.self),
@@ -119,10 +150,7 @@ final class BackgroundInput {
             local(event, primer ? -1 : point.x - frame.minX, primer ? -1 : point.y - frame.minY)
             return event
         }
-        for (index, event) in events.enumerated() {
-            post(pid, event)
-            if index < events.count - 1 { Thread.sleep(forTimeInterval: index == 0 ? 0.015 : (chromium && index == 2) ? 0.100 : (chromium && index == 1) ? 0.001 : 0.028) }
-        }
+        try postEvents(events, pid: pid, post: post, spacing: 0.028, delays: events.indices.map { index in index == 0 ? 0.015 : (chromium && index == 2) ? 0.100 : (chromium && index == 1) ? 0.001 : 0.028 })
     }
     /// Rich gestures remain addressed to one owning process and window.
     /// No global event tap, focus activation, or physical cursor warp is used.
@@ -164,7 +192,7 @@ final class BackgroundInput {
             local(event,location.x-frame.minX,location.y-frame.minY)
             return event
         }
-        for event in events { post(pid,event); Thread.sleep(forTimeInterval: 0.012) }
+        try postEvents(events, pid: pid, post: post, spacing: 0.012)
     }
 
 }

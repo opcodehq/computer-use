@@ -27,6 +27,7 @@ test('preview Stop cancels in-flight input, stays paused, and requires explicit 
   let stop!:()=>void, started!:()=>void;
   const active=new Promise<void>(resolve=>started=resolve);
   const session=new DriverSession(async(method,_args,signal)=>{
+    if(method==='input_resume') return {resumed:true};
     if(method==='observe') return snapshot;
     started();return new Promise((_resolve,reject)=>signal!.addEventListener('abort',()=>reject(new Error('cancelled')),{once:true}));
   },async callback=>{stop=callback;return {send:()=>{},close:async()=>{}};});

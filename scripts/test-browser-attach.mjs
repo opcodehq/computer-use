@@ -6,12 +6,13 @@ import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright-core';
 import assert from 'node:assert/strict';
+import {createInterface} from 'node:readline';
 const bundle=resolve('.context/browser-attach-tools.mjs');
 await build({entryPoints:['src/browser/tools.ts'],outfile:bundle,bundle:true,packages:'external',platform:'node',format:'esm'});
 const {BrowserTools}=await import(bundle+'?t='+Date.now());
 const dir=await mkdtemp(join(tmpdir(),'cu-attach-'));
 const chrome=spawn(process.env.TEST_CHROME_PATH ?? 'google-chrome',['--headless=new','--no-sandbox','--remote-debugging-port=0','--user-data-dir='+dir,'--no-first-run','about:blank'],{stdio:'ignore'});
-let controller;const tool=new BrowserTools();
+let controller;const tool=new BrowserTools({},1000);
 try {
  let port='';for(let i=0;i<100&&!port;i++){port=(await readFile(join(dir,'DevToolsActivePort'),'utf8').catch(()=>'' )).split('\n')[0]??'';if(!port)await delay(100);}
  assert(port,'Chrome debugging endpoint ready');
@@ -24,7 +25,37 @@ try {
  const button=observed.nodes.find(n=>n.name==='Read request');assert(button);
  await tool.call({operation:'click',pageId,snapshotId:observed.snapshotId,ref:button.ref});assert.equal(await page.locator('button').innerText(),'Opened');
  const capture=await tool.call({operation:'capture',pageId});assert(capture.image.base64.length>100);
+ await page.setContent('<button onclick="this.textContent=\'Clicked\'">Blocked target</button><div style="position:fixed;inset:0;background:white;z-index:10">Consent overlay</div>');
+ const blocked=await tool.call({operation:'observe',pageId});const target=blocked.nodes.find(n=>n.name==='Blocked target');assert(target);
+ await assert.rejects(tool.call({operation:'click',pageId,snapshotId:blocked.snapshotId,ref:target.ref},AbortSignal.timeout(5000)),/Timeout/);
+ assert.equal(page.isClosed(),false);assert.equal((await tool.call({operation:'tabs'})).length,1);
+ assert.equal(await page.locator('button').innerText(),'Blocked target','A blocked click must not be replayed');
+ const beforeAbort=await tool.call({operation:'observe',pageId});const abortTarget=beforeAbort.nodes.find(n=>n.name==='Blocked target');
+ await assert.rejects(tool.call({operation:'click',pageId,snapshotId:beforeAbort.snapshotId,ref:abortTarget.ref},AbortSignal.timeout(50)));
+ await tool.close();
+ const reattached=await tool.call({operation:'attach',endpoint:'http://127.0.0.1:'+port});
+ assert.notEqual(reattached.tabs[0].id,pageId);
+ await assert.rejects(tool.call({operation:'observe',pageId}),/Unknown/);
+ const fresh=await tool.call({operation:'observe',pageId:reattached.tabs[0].id});assert.ok(fresh.nodes.some(n=>n.name==='Blocked target'));
+ assert.equal(await page.locator('button').innerText(),'Blocked target','Reconnect must not replay a previous click');
  await tool.call({operation:'detach'});assert.equal(page.isClosed(),false);assert.equal((await context.cookies('https://example.com'))[0].value,'preserve-me');
  await assert.rejects(tool.call({operation:'observe',pageId}),/Open the session browser/);
- console.log('PASS existing-browser DOM, action, screenshot, cookies and tab preservation on detach');
+ const bridgeBundle=resolve('.context/browser-attach-bridge-test.mjs');
+ await build({entryPoints:['scripts/benchmark-browser-bridge.ts'],outfile:bridgeBundle,bundle:true,packages:'external',platform:'node',format:'esm'});
+ const bridge=spawn(process.execPath,[bridgeBundle,'--endpoint','http://127.0.0.1:'+port],{env:{...process.env,DISPLAY:'',WAYLAND_DISPLAY:''},stdio:['pipe','pipe','pipe']});
+ const lines=createInterface({input:bridge.stdout}),queue=[],waiters=[];let serial=0;
+ lines.on('line',line=>{const value=JSON.parse(line);const waiter=waiters.shift();waiter?waiter(value):queue.push(value);});
+ const next=async()=>{if(queue.length)return queue.shift();let timer;try{return await Promise.race([new Promise(r=>waiters.push(r)),new Promise((_,j)=>{timer=setTimeout(()=>j(Error('Bridge reply deadline')),10000);})]);}finally{clearTimeout(timer);}};
+ const call=async(args)=>{const id=++serial;bridge.stdin.write(JSON.stringify({id,args})+'\n');const reply=await next();assert.equal(reply.id,id);return reply;};
+ try {
+  const ready=await next();assert.equal(ready.method,'ready');const bridgePage=ready.result.tabs[0].id;
+  const snapshot=(await call({operation:'observe',pageId:bridgePage})).result;
+  const blockedRef=snapshot.nodes.find(n=>n.name==='Blocked target');assert(blockedRef);
+  const failed=await call({operation:'click',pageId:bridgePage,snapshotId:snapshot.snapshotId,ref:blockedRef.ref});assert.match(failed.error,/Timeout/);
+  assert.equal((await call({operation:'tabs'})).result.length,1,'Blocked click must preserve the bridge connection');
+  const recovered=(await call({operation:'reconnect'})).result;assert.notEqual(recovered.tabs[0].id,bridgePage);
+  assert.match((await call({operation:'attach',endpoint:'http://127.0.0.1:1'})).error,/outside/);
+  assert.equal(await page.locator('button').innerText(),'Blocked target');
+ } finally {lines.close();bridge.kill('SIGTERM');}
+ console.log('PASS existing-browser DOM, action, screenshot, blocked-action timeout, reconnect, cookies and tab preservation on detach');
 } finally {await tool.close();await controller?.close();chrome.kill('SIGTERM');await delay(300);await rm(dir,{recursive:true,force:true});}

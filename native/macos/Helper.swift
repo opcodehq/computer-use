@@ -56,7 +56,7 @@ import ApplicationServices
         Task { @MainActor in
             defer { try? pipe.fileHandleForWriting.close() }
             while process.isRunning {
-                let state = ["accessibility": AXIsProcessTrusted(), "screenRecording": CGPreflightScreenCaptureAccess()]
+                let state = ["accessibility": AXIsProcessTrusted(), "screenRecording": CGPreflightScreenCaptureAccess(), "inputMonitoring": CGPreflightListenEventAccess()]
                 if var data = try? JSONSerialization.data(withJSONObject: state) {
                     data.append(10)
                     do { try pipe.fileHandleForWriting.write(contentsOf: data) } catch { break }
@@ -73,12 +73,14 @@ import ApplicationServices
                   let request = try JSONSerialization.jsonObject(with: line) as? [String: Any],
                   let requestID = request["id"] as? String else { throw DriverFailure(code: "InvalidRequest", message: "Invalid request envelope.") }
             id = requestID
-            guard !busy else { throw DriverFailure(code: "DriverBusy", message: "Another connection is using the Mac driver. Retry after its request finishes.") }
+            guard !busy || ["previewFrame", "previewStop"].contains(request["method"] as? String ?? "") else { throw DriverFailure(code: "DriverBusy", message: "Another connection is using the Mac driver. Retry after its request finishes.") }
             if request["method"] as? String == "helperShutdown" { exit(0) }
-            busy = true
-            defer { busy = false }
+            let exclusive = !["previewFrame", "previewStop"].contains(request["method"] as? String ?? "")
+            if exclusive { busy = true }
+            defer { if exclusive { busy = false } }
             if request["method"] as? String == "requestAccessibility" { showPermissionGuide("accessibility") }
             if request["method"] as? String == "requestScreenRecording" { showPermissionGuide("screenRecording") }
+            if request["method"] as? String == "requestInputMonitoring" { showPermissionGuide("inputMonitoring") }
             var value = try await driver.handle(request)
             if request["method"] as? String == "status", var status = value as? [String: Any] {
                 status["permissionOwner"] = "Opcode"
@@ -137,7 +139,7 @@ import ApplicationServices
             activeClients += 1
             let driver = Driver()
             Task { @MainActor in
-                defer { Darwin.close(client); activeClients -= 1 }
+                defer { driver.closePreview(); Darwin.close(client); activeClients -= 1 }
                 var buffer = Data()
                 while let chunk = await readChunk(client) {
                     buffer.append(chunk)
