@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,writeFile,mkdir,symlink,rm} from 'node:fs/promises';
+import {mkdtemp,writeFile,mkdir,symlink,rm,realpath} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {DesktopTool} from '../src/tool/service.js';
@@ -73,7 +73,12 @@ test('paste resolves workspace files and refuses symlink escape before clipboard
     const inside=join(workspace,'inside.txt'),outside=join(root,'outside.txt');
     await Promise.all([writeFile(inside,'draft'),writeFile(outside,'private')]);
     await symlink(outside,join(workspace,'escape.txt'));
-    assert.deepEqual(await pastePayload({filePath:inside},workspace),{filePath:inside});
+    const canonicalInside=await realpath(inside);
+    assert.deepEqual(await pastePayload({filePath:inside},workspace),{filePath:canonicalInside});
+    // macOS aliases /var through /private; exercise an aliased workspace on every OS.
+    const alias=join(root,'workspace-alias');await symlink(workspace,alias);
+    assert.deepEqual(await pastePayload({filePath:join(alias,'inside.txt')},alias),{filePath:canonicalInside});
+    await assert.rejects(pastePayload({filePath:join(alias,'escape.txt')},alias),/outside/);
     await assert.rejects(pastePayload({filePath:join(workspace,'escape.txt')},workspace),/outside/);
     await assert.rejects(pastePayload({text:'draft',filePath:inside},workspace),/exactly one/);
   } finally {await rm(root,{recursive:true,force:true});}
