@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `desktop_browser` gains `batch`: up to 32 known steps (fill, select, check, click, key, navigate, wait, read) in one call, with exact single-element targets found afresh, local waiting and one compact result. It stops at the first problem, reports what completed, and never replays.
 - MCP observations are compact by default: window tabs, up to 60 controls with exact refs, and some text, with anything left out counted. `desktop_observe` gains `query`, `includeText` and `detail: "full"`. CLI sessions are unchanged.
 - Batch Mac accessibility attributes, read siblings concurrently with deterministic assembly, and skip unnecessary probes while preserving secure-field checks and nonempty container values. Read tabs and toolbars before page content can exhaust the scan budget.
 - Reduce MCP startup by bundling command dependencies; keep the main thread available for previews during native scans.

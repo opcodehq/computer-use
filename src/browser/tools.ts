@@ -2,6 +2,7 @@ import { createRequire } from "node:module";
 import { realpathSync } from "node:fs";
 import { dirname } from "node:path";
 import { compiled } from "../tool/runtime.js";
+import { parseBatch, runBatch } from "./batch.js";
 import {
   type BrowserContext,
   type Browser,
@@ -56,6 +57,7 @@ const operations = [
   "key",
   "scroll",
   "select",
+  "batch",
   "upload",
   "dialogs",
   "dialog",
@@ -90,6 +92,7 @@ function url(value: string) {
 /** Bind refs to exact pages in an owned context or explicitly connected local browser. */
 export class BrowserTools {
   private context?: BrowserContext;
+  private owned?: Browser;
   private attached?: Browser;
   private pageListener?: (page: Page) => void;
   private listeners: Array<() => void> = [];
@@ -176,7 +179,8 @@ export class BrowserTools {
     if (!this.refs.has(ref) && lazy) {
       const handle = await lazy.pool.evaluateHandle((pool: any, index: number) => pool.elements[index], lazy.index);
       const element = handle.asElement();
-      if (!element) { await handle.dispose(); throw new Error("Stale browser ref."); }
+      // The snapshot may have been replaced while the page was slow to answer.
+      if (!element || input.snapshotId !== this.snapshotId) { void handle.dispose().catch(() => {}); throw new Error("Stale browser ref."); }
       this.refs.set(ref, { ...lazy, element: element as ElementHandle });
     }
     const b = this.refs.get(ref);
@@ -358,6 +362,7 @@ export class BrowserTools {
           headless: process.platform === "darwin",
           ...this.launch,
         });
+        this.owned = browser;
         try {
           this.context = await browser.newContext({
             acceptDownloads: true,
@@ -366,6 +371,7 @@ export class BrowserTools {
           if(this.actionTimeoutMs!==undefined)this.context.setDefaultTimeout(this.actionTimeoutMs);
         } catch (error) {
           await browser.close();
+          this.owned = undefined;
           throw error;
         }
         this.context.on("page", (page) => this.register(page));
@@ -492,6 +498,7 @@ export class BrowserTools {
     const attachedMac = Boolean(this.attached) && process.platform === 'darwin';
     if (attachedMac && ['key','insertText','doubleClick','rightClick','hover','drag'].includes(operation))
       throw new Error('This attached Mac gesture would require focus-sensitive browser input. Use a native semantic control or an isolated browser. No event sent.');
+    if (operation === "batch") return this.batch(input, page, attachedMac, signal);
     let action: () => Promise<unknown>;
     if (operation === "navigate") {
       const destination = url(required(input, "url"));
@@ -652,6 +659,49 @@ export class BrowserTools {
     }
   }
 
+  private async batch(
+    input: Record<string, unknown>,
+    page: Page,
+    attachedMac: boolean,
+    signal?: AbortSignal,
+  ) {
+    const batch = parseBatch(input);
+    const frame =
+      input.frameId === undefined
+        ? page.mainFrame()
+        : this.frames.get(String(input.frameId));
+    if (!frame || frame.page() !== page || frame.isDetached())
+      throw new Error("Unknown frame in this page.");
+    if (attachedMac && batch.actions.some((step) => step.action === "key"))
+      throw new Error("This attached Mac gesture would require focus-sensitive browser input. Use a native semantic control or an isolated browser. No event sent.");
+    if (frame !== page.mainFrame() && batch.actions.some((step) => step.action === "navigate"))
+      throw new Error("Navigation applies to the whole page. Omit frameId. Nothing was sent.");
+    const open = this.dialogList().filter((dialog) => dialog.pageId === this.pageId(page));
+    if (open.length)
+      return { status: "dialogPending", completed: 0, total: batch.actions.length, pageId: this.pageId(page), dialogs: open, next: "Answer the dialog first. Nothing was sent." };
+    let wake!: () => void;
+    const dialog = new Promise<void>((resolve) => { wake = resolve; });
+    this.dialogWake = wake;
+    try {
+      return await runBatch(batch, {
+        page, frame, attachedMac, signal, dialog,
+        resolve: (ref) => this.binding({ ref, snapshotId: input.snapshotId }, page),
+        pageId: this.pageId(page)!,
+        dialogs: () => this.dialogList(),
+        beforeInput: async (action) => {
+          await this.checkDisplayOwner();
+          // Consume before dispatch. A failed/aborted mutation is never replayed automatically.
+          this.snapshotId = "";
+          this.activity?.(action);
+        },
+        blocked: (execution) => { this.pending = execution; },
+        close: () => this.close(),
+      });
+    } finally {
+      this.dialogWake = undefined;
+    }
+  }
+
   status() {
     return {
       title: this.title,
@@ -787,7 +837,10 @@ export class BrowserTools {
     if (this.pageListener) this.context?.off("page", this.pageListener);
     this.pageListener = undefined;
     if (this.attached) await this.attached.close(); // CDP disconnect preserves the external browser.
-    else await this.context?.close();
+    // Context disposal can wait on a wedged renderer. Closing the owned browser
+    // terminates its process and settles pending input without asking that page.
+    else await this.owned?.close();
+    this.owned = undefined;
     this.attached = undefined;
     this.context = undefined;
     this.pages.clear();

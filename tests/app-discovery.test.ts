@@ -60,7 +60,8 @@ test('observations name their app and preview polling by PID never lists apps', 
   await assert.rejects(tool.call('preview_frame', { app: 'Editor', windowId: 7 }), /2 running apps/);
 });
 
-test('macOS discovery reads declared web support and orders apps and windows', { timeout: 60_000, skip: process.platform !== 'darwin' || spawnSync('xcrun', ['--find', 'swiftc']).status !== 0 }, async () => {
+const hasSwift = process.platform === 'darwin' && spawnSync('xcrun', ['--find', 'swiftc']).status === 0;
+(hasSwift ? test : test.skip)('macOS discovery reads declared web support and orders apps and windows', { timeout: 60_000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), 'cu-discovery-'));
   try {
     await writeFile(join(directory, 'main.swift'), `

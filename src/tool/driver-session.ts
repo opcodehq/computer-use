@@ -1,4 +1,5 @@
 import { browserReads } from '../browser/tools.js';
+import { BrowserBatchError } from '../browser/batch.js';
 import { Schema } from 'effect';
 import { SnapshotSchema, type Event } from '../shared/contracts.js';
 
@@ -64,7 +65,9 @@ export class DriverSession {
       return result;
     } catch (error) {
       if (this.controller.signal.aborted && mutating) {
-        throw Object.assign(new Error('Computer input stopped. The last action may have been delivered; observe before deciding whether to retry.'), { code: 'UserStopped', delivery: 'unknown' });
+        // A browser batch knows how far it got.
+        const batch = error instanceof BrowserBatchError ? error : undefined;
+        throw Object.assign(new Error(batch ? `Computer input stopped. ${batch.message}` : 'Computer input stopped. The last action may have been delivered; observe before deciding whether to retry.'), { code: 'UserStopped', delivery: 'unknown', ...(batch ? { batch: batch.batch } : {}) });
       }
       this.event({ state: 'blocked', message: 'Command did not finish. Inspect the tool response before continuing.' });
       throw error;
