@@ -19,6 +19,10 @@ struct SavedElement {
 @MainActor final class Driver {
     var windowPreview: WindowPreview?
     func closePreview() { windowPreview?.stop(); windowPreview = nil }
+    var changeWatch: ChangeWatch?
+    func closeChangeWatch() { changeWatch?.stop(); changeWatch = nil }
+    /// When this connection last sent input, so a read right after it lets the app settle.
+    var lastInput: Date?
     let backgroundInput = BackgroundInput()
     let visualDetector = VisualDetector()
     var visualRegions: [String: (region: VisualRegion, digest: String)] = [:]
@@ -80,14 +84,11 @@ struct SavedElement {
     }
 
     func string(_ element: AXUIElement, _ name: String) -> String {
-        guard let raw = value(element, name) else { return "" }
-        if let text = raw as? String { return String(text.prefix(2000)) }
-        if let number = raw as? NSNumber { return number.stringValue }
-        return ""
+        String(Attributes.text(value(element, name)).prefix(2000))
     }
 
     func name(_ element: AXUIElement) -> String {
-        for attribute in ["AXTitle", "AXDescription", "AXHelp", "AXPlaceholderValue", "AXIdentifier"] {
+        for attribute in Attributes.titles + ["AXIdentifier"] {
             let text = string(element, attribute)
             if !text.isEmpty { return text }
         }
@@ -104,7 +105,8 @@ struct SavedElement {
         if !AXIsProcessTrusted() { throw DriverFailure(code: "AccessibilityDenied", message: "Enable Accessibility for the app launching the driver in System Settings.") }
     }
 
-    func snapshot(_ pid: pid_t, windowID: CGWindowID? = nil, nodeLimit: Int = 1000) throws -> [String: Any] {
+    func snapshot(_ pid: pid_t, windowID: CGWindowID? = nil, options: ScanOptions = ScanOptions()) async throws -> [String: Any] {
+        let started = DispatchTime.now().uptimeNanoseconds
         try requireAX()
         observationErrors = 0; trackingObservation = true
         defer { trackingObservation = false }
@@ -112,7 +114,8 @@ struct SavedElement {
             throw DriverFailure(code: "AppClosed", message: "The selected application is no longer running.")
         }
         refs.removeAll(); visualRegions.removeAll(); visualCapturedAt = nil; lastCaptureImage = nil; captureFrame = nil; captureGeneration = ""
-        generation = UUID().uuidString; targetPID = pid; targetLaunch = app.launchDate
+        // Every ref repeats this, so keep it short. Unique, never reused or guessed.
+        generation = String(UInt64.random(in: (1 << 60)...UInt64.max), radix: 36); targetPID = pid; targetLaunch = app.launchDate
         let application = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(application, 1.5)
         // Chromium/Electron can expose only window chrome until accessibility is enabled.
@@ -122,12 +125,12 @@ struct SavedElement {
             activatedRenderers.insert(rendererIdentity)
             let enabled = AXUIElementSetAttributeValue(application, "AXManualAccessibility" as CFString, kCFBooleanTrue)
             if enabled == .success {
-                Thread.sleep(forTimeInterval: 0.25)
+                try await Task.sleep(nanoseconds: 250_000_000)
             } else if enabled == .attributeUnsupported,
                       let bundleURL = app.bundleURL,
                       FileManager.default.fileExists(atPath: bundleURL.appendingPathComponent("Contents/Frameworks/Electron Framework.framework").path) {
                 if AXUIElementSetAttributeValue(application, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue) == .success {
-                    Thread.sleep(forTimeInterval: 0.25)
+                    try await Task.sleep(nanoseconds: 250_000_000)
                 }
             }
         }
@@ -149,7 +152,7 @@ struct SavedElement {
                 // Renderer activation can temporarily remove its windows while rebuilding AX.
                 if attempt == 7 { break }
             } else if windowStatus != .cannotComplete || attempt >= 1 { break }
-            Thread.sleep(forTimeInterval: 0.2)
+            try await Task.sleep(nanoseconds: 200_000_000)
         }
         guard windowStatus == .success else {
             throw DriverFailure(code: "ObservationFailed", message: "Cannot read AXWindows (AX error \(windowStatus.rawValue)). Check the app is responsive and Accessibility is enabled for this launch identity.")
@@ -164,52 +167,13 @@ struct SavedElement {
         guard windowID == nil || selected != nil else { throw DriverFailure(code: "StaleTarget", message: "Requested window is no longer accessible. List windows again.") }
         guard let window = selected ?? focused ?? main ?? windows.first ?? childWindow else { throw DriverFailure(code: "UnsupportedSurface", message: "App returned no accessible windows. Open a window in the selected app first.") }
         targetWindow = window
-        let deadline = Date().addingTimeInterval(6)
-        var nodes: [[String: Any]] = []
-        var truncated = false
-        var visited: [CFHashCode: [AXUIElement]] = [:]
-        func walk(_ element: AXUIElement, _ depth: Int) {
-            if nodes.count >= nodeLimit || depth > 40 || Date() > deadline { truncated = true; return }
-            let hash = CFHash(element)
-            if visited[hash, default: []].contains(where: { CFEqual($0, element) }) { return }
-            visited[hash, default: []].append(element)
-            AXUIElementSetMessagingTimeout(element, 0.15)
-            let role = string(element, "AXRole")
-            let label = name(element)
-            let ref = "\(generation):\(nodes.count)"
-            let secure = role == "AXSecureTextField" || string(element, "AXSubrole") == "AXSecureTextField"
-            var supported = actions(element)
-            for attribute in ["AXValue", "AXSelectedText"] {
-                var writable = DarwinBoolean(false)
-                if AXUIElementIsAttributeSettable(element, attribute as CFString, &writable) == .success && writable.boolValue && !secure {
-                    supported.append(attribute == "AXValue" ? "setValue" : "insertText")
-                }
-            }
-            var focusable = DarwinBoolean(false)
-            if !secure && AXUIElementIsAttributeSettable(element, "AXFocused" as CFString, &focusable) == .success && focusable.boolValue {
-                supported.append("focus")
-            }
-            refs[ref] = SavedElement(element: element, role: role, name: label)
-            var node: [String: Any] = ["ref": ref, "role": role, "name": label,
-                          "value": secure ? "[secure]" : string(element, "AXValue"),
-                          "focused": (value(element, "AXFocused") as? Bool) ?? false,
-                          "enabled": (value(element, "AXEnabled") as? Bool) ?? true,
-                          "actions": secure ? [] : supported, "depth": depth]
-            if let frame = windowFrame(element) {
-                node["frame"] = ["x": frame.minX, "y": frame.minY, "width": frame.width, "height": frame.height]
-            }
-            nodes.append(node)
-            let children = value(element, "AXChildren") as? [AXUIElement] ?? []
-            for child in children {
-                if nodes.count >= nodeLimit || Date() > deadline { truncated = true; break }
-                walk(child, depth + 1)
-            }
-        }
-        walk(window, 0)
+        let scanned = try await scan(window, options)
         var result: [String: Any] = ["id": generation, "source": "ax", "pid": Int(pid),
-                "title": string(window, "AXTitle"), "nodes": nodes, "truncated": truncated || observationErrors > 0, "observationErrors": observationErrors,
+                "title": string(window, "AXTitle"), "nodes": scanned.nodes, "truncated": scanned.truncated || observationErrors > 0, "observationErrors": observationErrors,
                 "capturedAt": ISO8601DateFormatter().string(from: Date()),
-                "windowListed": windows.contains { CFEqual($0, window) }]
+                "windowListed": windows.contains { CFEqual($0, window) },
+                "scan": ["strategy": options.strategy, "collapsed": options.collapse, "visited": scanned.visited,
+                         "milliseconds": Int((DispatchTime.now().uptimeNanoseconds - started) / 1_000_000)] as [String: Any]]
         if let id = backgroundInput.windowID(window) {
             result["windowId"] = Int(id)
             if let onScreen = backgroundInput.isOnScreen(id) { result["windowOnScreen"] = onScreen }
@@ -501,12 +465,7 @@ struct SavedElement {
     }
 
     func windowFrame(_ element: AXUIElement) -> CGRect? {
-        guard let position = value(element, "AXPosition"), let size = value(element, "AXSize"),
-              CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
-        var point = CGPoint.zero; var dimensions = CGSize.zero
-        guard AXValueGetValue(position as! AXValue, .cgPoint, &point),
-              AXValueGetValue(size as! AXValue, .cgSize, &dimensions) else { return nil }
-        return CGRect(origin: point, size: dimensions)
+        Attributes.rect(value(element, "AXPosition"), value(element, "AXSize"))
     }
 
     func screenshot(_ request: [String: Any]) async throws -> [String: Any] {
@@ -620,6 +579,25 @@ struct SavedElement {
         try backgroundInput.click(pid: targetPID, windowID: windowID, frame: capturedFrame, point: point)
         generation = ""; refs.removeAll(); visualRegions.removeAll(); lastCaptureImage = nil
         return ["delivery": "dispatchedUnverified", "message": "Visual region clicked in the background. Read fresh state to verify."]
+    }
+
+    /// Running apps with enough identity to tell same-named processes apart and
+    /// to recognize a browser without knowing its brand.
+    /// `brief` leaves out what only choosing a browser needs, which reads every app's bundle.
+    func runningApps(brief: Bool = false) -> [[String: Any]] {
+        let browser = brief ? nil : URL(string: "https://example.com").flatMap { NSWorkspace.shared.urlForApplication(toOpen: $0) }?.standardizedFileURL
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        return Discovery.appOrder(NSWorkspace.shared.runningApplications.filter { $0.activationPolicy != .prohibited }.map { app in
+            var item: [String: Any] = ["pid": Int(app.processIdentifier), "name": app.localizedName ?? "Unknown",
+                                       "kind": app.activationPolicy == .regular ? "regular" : "accessory"]
+            if let id = app.bundleIdentifier { item["bundleId"] = id }
+            if app.processIdentifier == front { item["frontmost"] = true }
+            if !brief, let url = app.bundleURL {
+                if Discovery.opensWebLinks(Bundle(url: url)?.infoDictionary ?? [:]) { item["opensWebLinks"] = true }
+                if url.standardizedFileURL == browser { item["defaultBrowser"] = true }
+            }
+            return item
+        })
     }
 
     func installedApps() -> [(id: String, name: String, url: URL)] {
@@ -892,12 +870,17 @@ struct SavedElement {
                 if let raw = value(app, attribute), CFGetTypeID(raw) == AXUIElementGetTypeID() { candidates.append(raw as! AXUIElement) }
             }
             var ids = Set<CGWindowID>()
-            return candidates.compactMap { window -> [String: Any]? in
+            let main = value(app, "AXMainWindow")
+            return Discovery.windowOrder(candidates.compactMap { window -> [String: Any]? in
                 guard let id = backgroundInput.windowID(window), ids.insert(id).inserted else { return nil }
                 var item: [String: Any] = ["windowId": Int(id), "title": string(window, "AXTitle"), "minimized": (value(window, "AXMinimized") as? Bool) ?? false]
                 if let onScreen = backgroundInput.isOnScreen(id) { item["onScreen"] = onScreen }
+                if let main, CFEqual(main, window) { item["main"] = true }
+                let subrole = string(window, "AXSubrole")
+                if !subrole.isEmpty { item["subrole"] = subrole }
+                if let frame = windowFrame(window) { item["width"] = Double(frame.width); item["height"] = Double(frame.height) }
                 return item
-            }
+            })
         case "inputState":
             let cursor = CGEvent(source: nil)?.location ?? .zero
             return ["foregroundPID": Int(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0),
@@ -913,21 +896,33 @@ struct SavedElement {
             return ["granted": AXIsProcessTrustedWithOptions(options)]
         case "requestScreenRecording": return ["granted": CGRequestScreenCaptureAccess()]
         case "apps":
-            return NSWorkspace.shared.runningApplications.filter { $0.activationPolicy != .prohibited }.map { ["pid": Int($0.processIdentifier), "name": $0.localizedName ?? "Unknown"] as [String: Any] }
+            return runningApps(brief: request["brief"] as? Bool ?? false)
         case "snapshot":
             guard let pid = request["pid"] as? Int, pid > 0, pid <= Int(Int32.max) else { throw DriverFailure(code: "InvalidRequest", message: "Select an application.") }
-            // Yield the main actor so pending accessibility updates can be delivered.
-            try await Task.sleep(nanoseconds: 100_000_000)
+            // Right after input, give the app time to show its effect. Otherwise the
+            // main thread was free while this request was awaited, so nothing is pending.
+            if let lastInput, Date().timeIntervalSince(lastInput) < 1 { try await Task.sleep(nanoseconds: 100_000_000) }
             let requestedID: CGWindowID?
             if let id = request["windowId"] as? Int {
                 guard id > 0, let exact = CGWindowID(exactly: id) else { throw DriverFailure(code: "InvalidRequest", message: "Invalid window ID.") }
                 requestedID = exact
             } else { requestedID = nil }
-            let nodeLimit = min(2500, max(100, request["nodeLimit"] as? Int ?? 1000))
-            return try snapshot(pid_t(pid), windowID: requestedID, nodeLimit: nodeLimit)
+            return try await snapshot(pid_t(pid), windowID: requestedID, options: ScanOptions(request))
+        case "changes":
+            if request["stop"] as? Bool == true { closeChangeWatch(); return ["stopped": true] }
+            try requireAX()
+            guard let pid = request["pid"] as? Int, pid > 0, pid <= Int(Int32.max) else { throw DriverFailure(code: "InvalidRequest", message: "Select an application.") }
+            if changeWatch?.pid != pid_t(pid) { closeChangeWatch(); changeWatch = ChangeWatch(pid: pid_t(pid)) }
+            guard let watch = changeWatch else { throw DriverFailure(code: "ObservationFailed", message: "Cannot watch this app.") }
+            // Short turns: the connection answers nothing else meanwhile.
+            if let seen = request["after"] as? Int {
+                await watch.next(after: seen, milliseconds: min(1000, max(0, request["timeoutMs"] as? Int ?? 0)))
+            }
+            return ["count": watch.count, "watching": watch.watching]
         case "detect": return try await detect(request)
         case "detectImage": return try await detect(request, fromFile: true)
         case "execute":
+            lastInput = Date()
             if let action = request["action"] as? [String: Any], action["kind"] as? String == "visualClick" { return try await executeVisual(request) }
             let result = try execute(request)
             try await Task.sleep(nanoseconds: 150_000_000)

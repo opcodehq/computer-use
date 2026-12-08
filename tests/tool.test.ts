@@ -181,6 +181,7 @@ test('exact-line wait distinguishes typed command from output and never dispatch
   const tool = new DesktopTool(async method => {
     methods.push(method);
     if (method === 'apps') return [{ pid: 42, name: 'Calculator' }];
+    if (method !== 'snapshot') throw new Error(method);
     reads++;
     return { ...snapshot, nodes: [{ ...snapshot.nodes[0], name: '', value: reads === 1 ? '$ echo JEV_TEST' : '$ echo JEV_TEST\nJEV_TEST\n$' }] };
   });

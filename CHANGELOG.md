@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- MCP observations are compact by default: window tabs, up to 60 controls with exact refs, and some text, with anything left out counted. `desktop_observe` gains `query`, `includeText` and `detail: "full"`. CLI sessions are unchanged.
+- Batch Mac accessibility attributes, read siblings concurrently with deterministic assembly, and skip unnecessary probes while preserving secure-field checks and nonempty container values. Read tabs and toolbars before page content can exhaust the scan budget.
+- Reduce MCP startup by bundling command dependencies; keep the main thread available for previews during native scans.
+- `desktop_wait` responds to changes the app announces, reads quiet windows less often, and outlasts momentary read failures. Long reads no longer hold up previews or other connections.
+- Identify running apps by bundle ID, kind and web-link support; resolve apps by bundle ID and name the candidate PIDs when a name is ambiguous. `apps` lists menu bar and helper processes only with `includeAccessory`.
+- List an app's main window first, with sizes.
+- Keep interrupted input paused when the Mac helper restarts or is replaced.
+- Keep window previews running while an agent observes or acts.
 - Add a macOS backend for the shared desktop broker through the permission-owning Opcode helper.
 - Add scoped multiplayer presence, named cursor overlays, participant lists, and explicit input handoff for people and agents.
 - Add private sharing credentials, HTTPS clients, and OpenSSH tunnels with verified forwarding readiness.
