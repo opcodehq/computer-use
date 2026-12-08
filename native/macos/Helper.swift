@@ -73,9 +73,17 @@ import ApplicationServices
                   let request = try JSONSerialization.jsonObject(with: line) as? [String: Any],
                   let requestID = request["id"] as? String else { throw DriverFailure(code: "InvalidRequest", message: "Invalid request envelope.") }
             id = requestID
-            guard !busy || ["previewFrame", "previewStop"].contains(request["method"] as? String ?? "") else { throw DriverFailure(code: "DriverBusy", message: "Another connection is using the Mac driver. Retry after its request finishes.") }
+            // These touch no observation or input state, so a viewer polling frames
+            // never collides with the agent's own request, nor the agent with it.
+            let method = request["method"] as? String ?? ""
+            let exclusive = !["previewFrame", "previewStop", "apps", "changes"].contains(method)
+            // Reading can wait its turn. Input is refused instead: what it was
+            // decided on may have changed by then.
+            if ["snapshot", "windows", "status", "screenshot"].contains(method) {
+                for _ in 0..<200 where busy { try? await Task.sleep(nanoseconds: 15_000_000) }
+            }
+            guard !busy || !exclusive else { throw DriverFailure(code: "DriverBusy", message: "Another connection is using the Mac driver. Retry after its request finishes.") }
             if request["method"] as? String == "helperShutdown" { exit(0) }
-            let exclusive = !["previewFrame", "previewStop"].contains(request["method"] as? String ?? "")
             if exclusive { busy = true }
             defer { if exclusive { busy = false } }
             if request["method"] as? String == "requestAccessibility" { showPermissionGuide("accessibility") }
@@ -139,7 +147,7 @@ import ApplicationServices
             activeClients += 1
             let driver = Driver()
             Task { @MainActor in
-                defer { driver.closePreview(); Darwin.close(client); activeClients -= 1 }
+                defer { driver.closePreview(); driver.closeChangeWatch(); Darwin.close(client); activeClients -= 1 }
                 var buffer = Data()
                 while let chunk = await readChunk(client) {
                     buffer.append(chunk)

@@ -386,7 +386,9 @@ export class BrowserTools {
       await this.close();
       return { status: "closed" };
     }
-    if (!this.context) throw new Error("Open the session browser first.");
+    if (!this.context) throw new Error(
+        "This session's own separate browser is not open. That says nothing about browsers the user already has open: to read those, find the app with desktop_apps, then desktop_windows and desktop_observe. Only open a session browser when the task needs a separate one.",
+      );
     if (operation === "tabs")
       return Promise.all(
         [...this.pages].map(async ([id, page]) => ({

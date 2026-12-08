@@ -1,3 +1,4 @@
+import { resolveApp } from './apps.js';
 import { addVisualObservation, visualCandidates, type VisualOptions } from '../vision/observation.js';
 import { shareMenuForOpenedDocument } from './share-menu.js';
 import { decisionState } from './decision-state.js';
@@ -131,10 +132,7 @@ export async function runDesktopGoal(goal: string, app: string, request: NativeR
       emit({ state: 'blocked', message: 'No unique installed app matches that name. Use its exact application name.' }); return;
     }
   }
-  const apps = Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ pid: Schema.Number, name: Schema.String })))(await call('apps'));
-  const matches = apps.filter(a => String(a.pid) === app || a.name.toLowerCase() === app.toLowerCase());
-  if (matches.length !== 1) throw new Error('Select one running application.');
-  const pid = matches[0]!.pid;
+  const { pid } = resolveApp(await call('apps'), app);
   if ((exactText?.length ?? 0) > 8000) throw new Error('Exact text must be at most 8,000 characters.');
   const textValues = suppliedTextOptions(goal, exactText);
   const history: string[] = [];

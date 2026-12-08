@@ -7,6 +7,9 @@ final class InputAdmission: @unchecked Sendable {
     static let shared = InputAdmission()
     private let lock = NSLock()
     private var paused = false
+    /// A pause outlives this process: replacing or restarting the helper must not
+    /// resume input the user interrupted. Lives in the helper's private directory.
+    private let pauseMarker = "/tmp/opcode-cu-\(getuid())/input-paused"
     private var monitoring = false
     private var starting = false
     private var tap: CFMachPort?
@@ -14,6 +17,8 @@ final class InputAdmission: @unchecked Sendable {
     private let marker: Int64 = 0x4f50434f4445
 
     private init() {
+        var marker = stat()
+        paused = lstat(pauseMarker, &marker) == 0
         for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
             observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in self?.pause() })
         }
@@ -61,12 +66,19 @@ final class InputAdmission: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         return ["inputMonitoring": monitoring, "inputPaused": paused]
     }
-    func pause() { lock.lock(); paused = true; lock.unlock() }
+    func pause() {
+        lock.lock(); defer { lock.unlock() }
+        guard !paused else { return }
+        paused = true
+        let file = Darwin.open(pauseMarker, O_CREAT | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        if file >= 0 { Darwin.close(file) }
+    }
     func resume() throws {
         lock.lock(); defer { lock.unlock() }
         guard monitoring else {
             throw DriverFailure(code: "InputMonitoringRequired", message: "Enable Input Monitoring for Opcode and restart the helper before resuming.")
         }
+        unlink(pauseMarker)
         paused = false
     }
     func check() throws {

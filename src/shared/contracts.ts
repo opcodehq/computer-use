@@ -6,6 +6,9 @@ export const NodeSchema = Schema.Struct({
   visible: Schema.optional(Schema.Boolean),
   frame: Schema.optional(Schema.Struct({ x: Schema.Number, y: Schema.Number, width: Schema.Number, height: Schema.Number })),
   ref: Schema.String, role: Schema.String, name: Schema.String,
+  subrole: Schema.optional(Schema.String),
+  // Present when the value was cut short: its full length.
+  valueLength: Schema.optional(Schema.Number),
   value: Schema.String, enabled: Schema.Boolean,
   actions: Schema.Array(Schema.String), depth: Schema.Number,
 });
@@ -13,6 +16,8 @@ export const SnapshotSchema = Schema.Struct({
   accessibilityBackend: Schema.optional(Schema.Literals(['ax','atspi'])),
   visual: Schema.optional(Schema.Struct({ model: Schema.String, durationMs: Schema.Number, regionCount: Schema.Number, warning: Schema.optional(Schema.String) })),
   windowOnScreen: Schema.optional(Schema.Boolean), observationErrors: Schema.optional(Schema.Number), windowId: Schema.optional(Schema.Number), windowListed: Schema.optional(Schema.Boolean), capturedAt: Schema.optional(Schema.String),
+  scan: Schema.optional(Schema.Struct({ strategy: Schema.String, collapsed: Schema.Boolean, visited: Schema.Number, milliseconds: Schema.Number })),
+  app: Schema.optional(Schema.String),
   id: Schema.String, source: Schema.Literals(['ax', 'dom', 'visual']),
   pid: Schema.Number, title: Schema.String,
   nodes: Schema.Array(NodeSchema), truncated: Schema.Boolean,
@@ -45,7 +50,7 @@ export const ConfigSchema = Schema.Struct({
 });
 export type Config = typeof ConfigSchema.Type;
 export type Event = { state: string; message: string; snapshot?: Snapshot; image?: string; imageFrame?: { x: number; y: number; width: number; height: number }; candidate?: Candidate };
-export type AppInfo = { pid: number; name: string };
+export type AppInfo = { pid: number; name: string; kind?: 'regular' | 'accessory' };
 export type Status = { visual?: { ocr: boolean; modelInstalled: boolean; modelPath: string }; accessibility: boolean; screenRecording: boolean; platform: string; error?: string };
 export interface DesktopAPI {
   connection(): Promise<{ configured: boolean; saved: boolean; path: string; error?: string }>;

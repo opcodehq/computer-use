@@ -9,6 +9,7 @@ import { DesktopDriver, driverLayer } from '../main/driver.js';
 import { SnapshotSchema, type Snapshot, type Candidate, type Event } from '../shared/contracts.js';
 import { pressCandidates, textCandidates } from './candidates.js';
 import { decisionState } from './decision-state.js';
+import { listedApps, resolveApp } from './apps.js';
 import { validateCandidate } from '../main/policy.js';
 
 export type ActInput = { app: string; instruction: string; operation?: 'press' | 'focus' | 'setValue' | 'insertText'; text?: string; dryRun?: boolean };
@@ -27,6 +28,11 @@ export const jevSelector = (getKey: () => string | undefined): Selector => async
 
 export const selectWithJev = jevSelector(() => process.env.TYPESAFE_API_KEY);
 
+/** How this session reads windows unless a call asks for every element. */
+export type ScanDefaults = { collapse?: boolean; nodeLimit?: number };
+/** A wait outlasts these: the window may be readable again a moment later. */
+const transient = new Set(['DriverBusy', 'DriverTimeout', 'ObservationFailed']);
+
 export class DesktopTool {
   private busy = false;
   private latest?: Snapshot;
@@ -36,7 +42,7 @@ export class DesktopTool {
     this.history.push(JSON.stringify(event));
     this.history = this.history.slice(-20);
   }
-  constructor(private request: (method: string, args?: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>, private select: Selector = selectWithJev, private progress: (stage: string, candidate?: Candidate, snapshot?: Snapshot) => void = () => {}, private readonly interactionMode: 'background' | 'foreground' = process.env.JEV_INTERACTION_MODE === 'foreground' ? 'foreground' : 'background') {}
+  constructor(private request: (method: string, args?: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>, private select: Selector = selectWithJev, private progress: (stage: string, candidate?: Candidate, snapshot?: Snapshot) => void = () => {}, private readonly interactionMode: 'background' | 'foreground' = process.env.JEV_INTERACTION_MODE === 'foreground' ? 'foreground' : 'background', private readonly scan: ScanDefaults = {}) {}
   /** Display-only capture of the current observation; never re-observe or invalidate refs. */
   async previewFrame(signal?:AbortSignal):Promise<{snapshot:Snapshot;image:string}|undefined> {
     const snapshot=this.latest;if(!snapshot||this.busy)return undefined;
@@ -115,15 +121,20 @@ export class DesktopTool {
       if (name === 'preview_frame') {
         if (typeof input.app !== 'string' || !Number.isSafeInteger(input.windowId) || Number(input.windowId) <= 0)
           throw new Error('Preview requires an exact app and windowId.');
-        const apps = await request('apps') as {pid:number;name:string}[];
-        const matches = apps.filter(app => String(app.pid) === input.app || app.name.toLowerCase() === String(input.app).toLowerCase());
-        if (matches.length !== 1 || (process.env.JEV_ALLOWED_APP && matches[0]!.name !== process.env.JEV_ALLOWED_APP))
-          throw new Error('Preview app is unavailable or outside the session scope.');
-        const frame = await request('previewFrame', {pid:matches[0]!.pid,windowId:input.windowId,after:input.after ?? 0});
+        // Frames poll several times a second and the driver itself checks that the
+        // PID owns the window, so an unscoped PID needs no app listing each time.
+        let pid = Number(input.app);
+        if (!Number.isSafeInteger(pid) || pid <= 0 || process.env.JEV_ALLOWED_APP) {
+          const target = resolveApp(await request('apps', { brief: true }), input.app);
+          if (process.env.JEV_ALLOWED_APP && target.name !== process.env.JEV_ALLOWED_APP)
+            throw new Error('Preview app is unavailable or outside the session scope.');
+          pid = target.pid;
+        }
+        const frame = await request('previewFrame', {pid,windowId:input.windowId,after:input.after ?? 0});
         return frame;
       }
       if (name === 'status') return { interactionMode: this.interactionMode, permissions: await request('status'), typesafeConfigured: Boolean(process.env.TYPESAFE_API_KEY) };
-      if (name === 'apps') return await request('apps');
+      if (name === 'apps') return listedApps(await request('apps'), input.includeAccessory === true);
       if (name === 'installed_apps') return await request('installedApps');
       if (name === 'launch') {
         if (typeof input.app !== 'string' || !input.app.trim()) throw new Error('Supply an exact installed app name or bundle ID.');
@@ -147,25 +158,27 @@ export class DesktopTool {
         candidateRefs: Schema.optional(Schema.Array(Schema.String)), expectedOutput: Schema.optional(Schema.String),
         outputOnly: Schema.optional(Schema.Boolean), waitText: Schema.optional(Schema.String), timeoutMs: Schema.optional(Schema.Number), match: Schema.optional(Schema.Literals(['contains','exactLine'])),
         windowId: Schema.optional(Schema.Number), nodeLimit: Schema.optional(Schema.Number),
+        detail: Schema.optional(Schema.Literals(['compact','full'])), includeText: Schema.optional(Schema.Boolean),
         visual: Schema.optional(Schema.Boolean), modelPath: Schema.optional(Schema.String), overlay: Schema.optional(Schema.Boolean),
         app: Schema.String, instruction: Schema.optional(Schema.String),
         operation: Schema.optional(Schema.Literals(['press', 'focus', 'setValue', 'insertText'])),
         key: Schema.optional(Schema.String), snapshotId: Schema.optional(Schema.String), ref: Schema.optional(Schema.String),
         animate: Schema.optional(Schema.Boolean), text: Schema.optional(Schema.String), dryRun: Schema.optional(Schema.Boolean),
       }))(input);
-      const apps = Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ pid: Schema.Number, name: Schema.String })))(await request('apps'));
-      const matches = apps.filter(app => String(app.pid) === args.app || app.name.toLowerCase() === args.app.toLowerCase());
-      if (matches.length !== 1) throw new Error('App must match exactly one running application name or PID. Use apps to list them.');
-      const pid = matches[0]!.pid;
-      if (process.env.JEV_ALLOWED_APP && matches[0]!.name !== process.env.JEV_ALLOWED_APP) throw new Error('This session is scoped to another app.');
+      const target = resolveApp(await request('apps', { brief: true }), args.app);
+      const pid = target.pid;
+      if (process.env.JEV_ALLOWED_APP && target.name !== process.env.JEV_ALLOWED_APP) throw new Error('This session is scoped to another app.');
       if (args.expectedOutput !== undefined && (!args.expectedOutput.trim() || args.expectedOutput.length > 4000)) throw new Error('Expected output must contain 1–4000 characters.');
       if (name === 'windows') return await request('windows', { pid });
       let pinnedWindow = args.windowId ?? (this.latest?.pid === pid ? this.latest.windowId : undefined);
       let observationImage: string | undefined;
+      const nodeLimit = args.nodeLimit ?? this.scan.nodeLimit;
       const observe = async () => {
         this.latest = undefined;
-        const semantic = Schema.decodeUnknownSync(SnapshotSchema)(await request('snapshot', { pid, ...(pinnedWindow === undefined ? {} : { windowId: pinnedWindow }), ...(args.nodeLimit === undefined ? {} : { nodeLimit: args.nodeLimit }) }));
-        const { snapshot, image } = await addVisualObservation(semantic, request, args);
+        const semantic = Schema.decodeUnknownSync(SnapshotSchema)(await request('snapshot', { pid, ...(pinnedWindow === undefined ? {} : { windowId: pinnedWindow }), ...(nodeLimit === undefined ? {} : { nodeLimit }),
+          ...(this.scan.collapse && args.detail !== 'full' ? { collapse: true } : {}), ...(args.includeText && args.detail !== 'full' ? { textLimit: 20_000 } : {}) }));
+        const { snapshot: observed, image } = await addVisualObservation(semantic, request, args);
+        const snapshot = { ...observed, app: target.name };
         observationImage = image;
         this.latest = snapshot;
         this.progress('observed', undefined, snapshot);
@@ -212,15 +225,45 @@ export class DesktopTool {
         const timeout = args.timeoutMs ?? 5000;
         if (!Number.isFinite(timeout) || timeout < 0 || timeout > 30000) throw new Error('Wait timeout must be 0–30000 ms.');
         const until = performance.now() + timeout;
-        let snapshot: Snapshot;
-        do {
-          snapshot = await observe();
-          const matches = snapshot.nodes.filter(node => (!args.outputOnly || (node.role === 'AXStaticText' && !node.actions.some(action => ['setValue', 'insertText'].includes(action)))) && node.value !== '[secure]' && [node.name, node.value].some(text => args.match === 'contains' ? text.includes(args.waitText!) : text.split(/\r?\n/).some(line => line.trim() === args.waitText)));
-          if (matches.length) { this.remember({ event: 'verification', outcome: 'matched', text: args.waitText.slice(0, 400), evidence: 'AX readback' }); return { status: 'matched', dispatched: false, matchedRefs: matches.map(node => node.ref), timingMs: timings(), snapshot }; }
-          if (performance.now() >= until) break;
-          await delay(Math.min(200, Math.max(0, until - performance.now())), undefined, { signal });
-        } while (performance.now() < until);
-        return { status: 'notObserved', dispatched: false, message: 'Expected text was not observed; this does not prove absence in a partial tree.', snapshot: snapshot! };
+        const remaining = () => Math.max(0, until - performance.now());
+        // Announced changes cut a pause short, but not every app announces every
+        // change, so a read always follows. Reading never takes over half the time.
+        const changes = async (wait: Record<string, unknown> = {}): Promise<number | undefined> => {
+          try {
+            const reply = await request('changes', { pid, ...wait }) as { count?: unknown; watching?: unknown } | undefined;
+            return reply?.watching === true && Number.isSafeInteger(reply.count) ? Number(reply.count) : undefined;
+          } catch { signal?.throwIfAborted(); return undefined; }
+        };
+        let seen: number | undefined;
+        let watched = false;
+        let pause = 200;
+        let snapshot: Snapshot | undefined;
+        let observationError: string | undefined;
+        try {
+          for (;;) {
+            const startedReading = performance.now();
+            try { snapshot = await observe(); observationError = undefined; }
+            catch (error) {
+              signal?.throwIfAborted();
+              if (!(error instanceof Error && 'code' in error && transient.has(String(error.code)))) throw error;
+              snapshot = undefined; observationError = error.message;
+            }
+            const matches = (snapshot?.nodes ?? []).filter(node => (!args.outputOnly || (node.role === 'AXStaticText' && !node.actions.some(action => ['setValue', 'insertText'].includes(action)))) && node.value !== '[secure]' && [node.name, node.value].some(text => args.match === 'contains' ? text.includes(args.waitText!) : text.split(/\r?\n/).some(line => line.trim() === args.waitText)));
+            if (matches.length) { this.remember({ event: 'verification', outcome: 'matched', text: args.waitText.slice(0, 400), evidence: 'AX readback' }); return { status: 'matched', dispatched: false, matchedRefs: matches.map(node => node.ref), timingMs: timings(), snapshot }; }
+            if (!remaining()) break;
+            await delay(Math.min(remaining(), Math.max(150, performance.now() - startedReading)), undefined, { signal });
+            const before = seen;
+            if (!watched) { watched = true; seen = await changes(); }
+            else if (seen !== undefined) seen = await changes({ after: seen, timeoutMs: Math.round(Math.min(remaining(), pause)) });
+            if (seen === undefined) await delay(Math.min(remaining(), Math.max(0, pause - 150)), undefined, { signal });
+            // Quiet windows are read less and less often.
+            pause = before !== undefined && seen !== undefined && seen > before ? 200 : Math.min(1000, pause * 2);
+          }
+        } finally {
+          if (watched) void this.request('changes', { stop: true }).catch(() => {});
+        }
+        return { status: 'notObserved', dispatched: false, message: 'Expected text was not observed; this does not prove absence in a partial tree.', timingMs: timings(),
+          ...(snapshot ? { snapshot } : {}), ...(observationError ? { observationError } : {}) };
       }
       const usesRefs = ['execute', 'key', 'click', 'type', 'input', 'pointer', 'select_text', 'scroll', 'menu', 'paste'].includes(name) || args.candidateRefs !== undefined;
       const before = usesRefs ? this.latest : await observe();
@@ -367,8 +410,8 @@ function outputRefs(snapshot: Snapshot, expected: string) {
     .map(node => node.ref);
 }
 
-export function createDesktopTool(binary: string, progress: (event: Event) => void = () => {}, captureHook?: (method:string, run:()=>Promise<unknown>)=>Promise<unknown>) {
+export function createDesktopTool(binary: string, progress: (event: Event) => void = () => {}, captureHook?: (method:string, run:()=>Promise<unknown>)=>Promise<unknown>, scan: ScanDefaults = {}) {
   const runtime = ManagedRuntime.make(driverLayer(binary));
-  const tool = new DesktopTool((method, args, signal) => { const run=()=>runtime.runPromise(Effect.flatMap(DesktopDriver, driver => driver.request(method, args)), { signal });return captureHook?captureHook(method,run):run(); }, selectWithJev, (state, candidate, snapshot) => progress({ state, candidate, snapshot, message: state === 'acting' ? 'Applying your agent’s action.' : 'Reading fresh app state.' }));
+  const tool = new DesktopTool((method, args, signal) => { const run=()=>runtime.runPromise(Effect.flatMap(DesktopDriver, driver => driver.request(method, args)), { signal });return captureHook?captureHook(method,run):run(); }, selectWithJev, (state, candidate, snapshot) => progress({ state, candidate, snapshot, message: state === 'acting' ? 'Applying your agent’s action.' : 'Reading fresh app state.' }), undefined, scan);
   return { tool, close: () => runtime.dispose() };
 }
