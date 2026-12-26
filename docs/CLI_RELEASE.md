@@ -54,6 +54,12 @@ The release builder does not sign/notarize releases or publish them. Public
 release signing and hosting remain distribution work; there is no download URL
 or Homebrew formula advertised yet. Do not bypass macOS security prompts.
 
+The permission-owning helper is signed separately, by `cu install` on the Mac
+that runs it. Set `CU_CODESIGN_IDENTITY` there to sign it with a stable identity
+and the hardened runtime; a helper meant for other Macs must then be notarized
+with `scripts/notarize-macos-helper.sh`. See
+[Signing, so permissions survive rebuilds](MAC_DESKTOP.md#signing-so-permissions-survive-rebuilds).
+
 ## Packaging checks
 
 ```sh

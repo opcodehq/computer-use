@@ -23,6 +23,20 @@ struct SavedElement {
     func closeChangeWatch() { changeWatch?.stop(); changeWatch = nil }
     /// When this connection last sent input, so a read right after it lets the app settle.
     var lastInput: Date?
+    /// The same moment on the capture clock: an image taken after input must not predate it.
+    var lastInputHost: Double?
+    var windowCapture: WindowCapture?
+    /// The app and pointer position a takeover displaced, to give back afterwards.
+    var displaced: (NSRunningApplication, CGPoint)?
+    /// A batch keeps its refs across steps; each step still revalidates its element.
+    var holdRefs = false
+    func invalidate() {
+        guard !holdRefs else { return }
+        generation = ""; refs.removeAll(); captureFrame = nil
+    }
+    /// Whether a request may bring the target forward when no background route exists.
+    static let defaultPolicy = ProcessInfo.processInfo.environment["CU_INPUT_POLICY"] == "takeover" ? "takeover" : "background"
+    func takeover(_ request: [String: Any]) -> Bool { (request["policy"] as? String ?? Self.defaultPolicy) == "takeover" }
     let backgroundInput = BackgroundInput()
     let visualDetector = VisualDetector()
     var visualRegions: [String: (region: VisualRegion, digest: String)] = [:]
@@ -276,11 +290,11 @@ struct SavedElement {
         guard foregroundAllowed || !["key", "click", "clickElement"].contains(kind) else {
             throw DriverFailure(code: "BackgroundOnly", message: "Physical input is disabled in background mode. Use semantic actions or an isolated desktop.")
         }
-        if !foregroundAllowed && NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID {
-            throw DriverFailure(code: "UserActiveInTarget", message: "The target app is currently foreground. Background automation yields to your work; retry only after you leave this app.")
+        if !foregroundAllowed && !takeover(request) && NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID {
+            throw DriverFailure(code: "UserActiveInTarget", message: "The target app is currently foreground. Background automation yields to your work; retry after you leave this app, or allow takeover.")
         }
         if ["selectText", "scroll", "paste", "menu"].contains(kind) {
-            defer { generation = ""; refs.removeAll(); captureFrame = nil }
+            defer { invalidate() }
             return try edit(action)
         }
         let result: AXError
@@ -290,8 +304,12 @@ struct SavedElement {
             guard actions(element).contains("AXPress") else { throw DriverFailure(code: "UnsupportedAction", message: "Control does not advertise AXPress.") }
             if foregroundAllowed && request["animate"] as? Bool == true { indicate(element) }
             // Traversal sets 150 ms on this very AX object. Actions need their own budget.
-            AXUIElementSetMessagingTimeout(element, 3)
-            result = AXUIElementPerformAction(element, "AXPress" as CFString)
+            // Web lists often put the working press on the row's content, not the row itself.
+            var pressed = element
+            if string(element, "AXRole") == "AXRow", let children = value(element, "AXChildren") as? [AXUIElement],
+               let inner = children.first(where: { actions($0).contains("AXPress") }) { pressed = inner }
+            AXUIElementSetMessagingTimeout(pressed, 3)
+            result = AXUIElementPerformAction(pressed, "AXPress" as CFString)
         case "focus":
             let element = try target(action)
             var writable = DarwinBoolean(false)
@@ -314,7 +332,12 @@ struct SavedElement {
             }
             if foregroundAllowed && request["animate"] as? Bool == true { indicate(element) }
             AXUIElementSetMessagingTimeout(element, 3)
-            result = AXUIElementSetAttributeValue(element, attribute as CFString, text as CFString)
+            // Sliders, steppers and the like hold a number and refuse a string.
+            if kind == "setValue", value(element, "AXValue") is NSNumber, !(value(element, "AXValue") is String), let number = Double(text.trimmingCharacters(in: .whitespaces)) {
+                result = AXUIElementSetAttributeValue(element, attribute as CFString, NSNumber(value: number))
+            } else {
+                result = AXUIElementSetAttributeValue(element, attribute as CFString, text as CFString)
+            }
         case "backgroundKey", "backgroundText":
             let element = try target(action)
             guard let window = targetWindow, let expectedID = backgroundInput.windowID(window),
@@ -327,6 +350,16 @@ struct SavedElement {
                 throw DriverFailure(code: "BackgroundUnavailable", message: "The exact keyboard receiver is ambiguous or no longer focused. Observe before retrying.")
             }
             guard let text = action["text"] as? String else { throw DriverFailure(code: "InvalidRequest", message: "Missing keyboard payload.") }
+            // Keys sent to a window on another desktop are dropped without a trace. An empty field can take the text directly.
+            if kind == "backgroundText", backgroundInput.isOnScreen(expectedID) == false,
+               (value(element, "AXValue") as? String ?? "x").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                var writable = DarwinBoolean(false)
+                if AXUIElementIsAttributeSettable(element, "AXValue" as CFString, &writable) == .success, writable.boolValue {
+                    AXUIElementSetMessagingTimeout(element, 3)
+                    result = AXUIElementSetAttributeValue(element, "AXValue" as CFString, text as CFString)
+                    break
+                }
+            }
             try backgroundInput.keyboard(pid: targetPID, windowID: expectedID, key: kind == "backgroundKey" ? text : nil, text: kind == "backgroundText" ? text : nil)
             result = .success
         case "doubleClick", "rightClick", "hover", "drag":
@@ -360,6 +393,7 @@ struct SavedElement {
                 throw DriverFailure(code: "BackgroundUnavailable", message: "Background click requires an exact window and non-protected control bounds.")
             }
             let point = CGPoint(x: frame.midX, y: frame.midY)
+            if string(element, "AXRole") == "AXRow", try selectRow(containing: element) { result = .success; break }
             let bundle = NSRunningApplication(processIdentifier: targetPID)?.bundleURL
             let chromium = bundle.map { FileManager.default.fileExists(atPath: $0.appendingPathComponent("Contents/Frameworks/Electron Framework.framework").path) } ?? false
             try backgroundInput.click(pid: targetPID, windowID: windowID, frame: bounds, point: point, chromium: chromium)
@@ -457,11 +491,12 @@ struct SavedElement {
         default:
             throw DriverFailure(code: "UnsupportedAction", message: "This driver supports press, setValue, insertText, named keys, and approved visual click.")
         }
-        generation = ""; refs.removeAll(); captureFrame = nil
+        invalidate()
         if result != .success {
             throw DriverFailure(code: "ActionOutcomeUnknown", message: "macOS did not confirm the action (AX error \(result.rawValue)). It may have been delivered; inspect fresh state before retrying.", delivery: "dispatchedUnverified")
         }
-        return ["delivery": "dispatchedUnverified", "message": "Action dispatched. Verify with a new observation."]
+        let route = ["press", "focus", "setValue", "insertText"].contains(kind) ? "ax" : ["clickElement", "key", "click"].contains(kind) ? "foreground" : "background"
+        return ["delivery": "dispatchedUnverified", "route": route, "message": "Action dispatched. Verify with a new observation."]
     }
 
     func windowFrame(_ element: AXUIElement) -> CGRect? {
@@ -491,7 +526,19 @@ struct SavedElement {
             config.showsCursor = false
             config.ignoreShadowsSingleWindow = true
             config.ignoreGlobalClipSingleWindow = true
-            let image = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: config)
+            var image: CGImage
+            do {
+                image = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: config)
+            } catch {
+                // The one-shot capture fails for some windows that a stream reads fine.
+                let streamed = try await capture(pid: targetPID, windowID: window.windowID, size: frame.size, maxEdge: Int(max(frame.width, frame.height)), after: lastInputHost).image
+                guard let context = CGContext(data: nil, width: config.width, height: config.height, bitsPerComponent: 8, bytesPerRow: 0,
+                                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { throw error }
+                context.interpolationQuality = .high
+                context.draw(streamed, in: CGRect(x: 0, y: 0, width: config.width, height: config.height))
+                guard let scaled = context.makeImage() else { throw error }
+                image = scaled
+            }
             guard let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]), data.count <= 6_000_000 else {
                 throw DriverFailure(code: "CaptureFailed", message: "Screenshot encoding failed or image exceeds limit.")
             }
@@ -577,8 +624,8 @@ struct SavedElement {
         }
         let point = CGPoint(x: targetBounds.midX, y: targetBounds.midY)
         try backgroundInput.click(pid: targetPID, windowID: windowID, frame: capturedFrame, point: point)
-        generation = ""; refs.removeAll(); visualRegions.removeAll(); lastCaptureImage = nil
-        return ["delivery": "dispatchedUnverified", "message": "Visual region clicked in the background. Read fresh state to verify."]
+        invalidate(); visualRegions.removeAll(); lastCaptureImage = nil
+        return ["delivery": "dispatchedUnverified", "route": "background", "message": "Visual region clicked in the background. Read fresh state to verify."]
     }
 
     /// Running apps with enough identity to tell same-named processes apart and
@@ -615,9 +662,9 @@ struct SavedElement {
 
     // Remote desktop operations stay in this permission-owning helper. The broker
     // serializes physical input; participant cursors are overlays, not HID devices.
-    func desktopWindows() throws -> [[String: Any]] {
+    func desktopWindows(onScreenOnly: Bool = true) throws -> [[String: Any]] {
         guard CGPreflightScreenCaptureAccess() else { throw DriverFailure(code: "permission_denied", message: "Grant Screen Recording to Opcode.") }
-        let entries = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        let entries = CGWindowListCopyWindowInfo(onScreenOnly ? [.optionOnScreenOnly, .excludeDesktopElements] : [.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         return entries.compactMap { item in
             guard let id = item[kCGWindowNumber as String] as? Int,
                   let pid = item[kCGWindowOwnerPID as String] as? Int, pid > 0,
@@ -848,6 +895,12 @@ struct SavedElement {
             }
             let configuration = NSWorkspace.OpenConfiguration()
             configuration.activates = foregroundAllowed
+            // A Chromium app stops drawing and updating its controls while hidden or on another desktop,
+            // so what is read there would be a step behind. These keep it current; other apps ignore them.
+            if ["Electron Framework.framework", "Chromium Embedded Framework.framework", "Google Chrome Framework.framework", "Microsoft Edge Framework.framework", "Brave Browser Framework.framework"]
+                .contains(where: { FileManager.default.fileExists(atPath: target.url.appendingPathComponent("Contents/Frameworks/\($0)").path) }) {
+                configuration.arguments = ["--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding"]
+            }
             let running = try await NSWorkspace.shared.openApplication(at: target.url, configuration: configuration)
             // NSWorkspace can return before the app has finished initializing.
             // Wait for readiness without bringing its window forward.
@@ -890,7 +943,7 @@ struct SavedElement {
                     "virtualCursor": virtualCursor.map { ["x": $0.x, "y": $0.y] } as Any? ?? NSNull()]
         case "status":
             _ = InputAdmission.shared
-            return ["inputMonitoring": CGPreflightListenEventAccess(), "inputListener": InputAdmission.shared.status["inputMonitoring"] ?? false, "inputPaused": InputAdmission.shared.status["inputPaused"] ?? false, "accessibility": AXIsProcessTrusted(), "screenRecording": CGPreflightScreenCaptureAccess(), "platform": "macOS", "visual": ["ocr": true, "modelInstalled": FileManager.default.fileExists(atPath: VisualDetector.defaultModelPath), "modelPath": VisualDetector.defaultModelPath]]
+            return ["protocol": 2, "inputPolicy": Self.defaultPolicy, "inputMonitoring": CGPreflightListenEventAccess(), "inputListener": InputAdmission.shared.status["inputMonitoring"] ?? false, "inputPaused": InputAdmission.shared.status["inputPaused"] ?? false, "accessibility": AXIsProcessTrusted(), "screenRecording": CGPreflightScreenCaptureAccess(), "platform": "macOS", "visual": ["ocr": true, "modelInstalled": FileManager.default.fileExists(atPath: VisualDetector.defaultModelPath), "modelPath": VisualDetector.defaultModelPath]]
         case "requestAccessibility":
             let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
             return ["granted": AXIsProcessTrustedWithOptions(options)]
@@ -908,6 +961,32 @@ struct SavedElement {
                 requestedID = exact
             } else { requestedID = nil }
             return try await snapshot(pid_t(pid), windowID: requestedID, options: ScanOptions(request))
+        case "observe":
+            guard let pid = request["pid"] as? Int, pid > 0, pid <= Int(Int32.max) else { throw DriverFailure(code: "InvalidRequest", message: "Select an application.") }
+            let requestedID: CGWindowID?
+            if let id = request["windowId"] as? Int {
+                guard id > 0, let exact = CGWindowID(exactly: id) else { throw DriverFailure(code: "InvalidRequest", message: "Invalid window ID.") }
+                requestedID = exact
+            } else { requestedID = nil }
+            await settle(pid_t(pid))
+            var result = try await snapshot(pid_t(pid), windowID: requestedID, options: ScanOptions(request))
+            if request["image"] as? Bool ?? true { await attachImage(to: &result, maxEdge: Self.maxEdge(request)) }
+            return result
+        case "captureWindow":
+            // Pixels only: needs Screen Recording, reads no accessibility and changes no refs.
+            guard let pid = request["pid"] as? Int, pid > 0, let id = request["windowId"] as? Int, id > 0,
+                  let window = try desktopWindows(onScreenOnly: false).first(where: { $0["id"] as? Int == id && $0["pid"] as? Int == pid }),
+                  let width = window["width"] as? Int, let height = window["height"] as? Int else {
+                throw DriverFailure(code: "StaleTarget", message: "Capture requires an exact PID and one of its windows.")
+            }
+            let started = WindowCapture.now()
+            let captured = try await capture(pid: pid_t(pid), windowID: CGWindowID(id), size: CGSize(width: width, height: height), maxEdge: Self.maxEdge(request),
+                                             after: (request["fresh"] as? Bool ?? false) ? started : nil)
+            guard let data = Self.jpeg(captured.image), data.count <= 4_000_000 else { throw DriverFailure(code: "CaptureFailed", message: "Image encoding failed or exceeds the limit.") }
+            return ["image": ["data": data.base64EncodedString(), "mimeType": "image/jpeg", "width": captured.image.width, "height": captured.image.height, "current": captured.current],
+                    "frame": ["x": window["x"] as? Double ?? 0, "y": window["y"] as? Double ?? 0, "width": width, "height": height],
+                    "imageScale": Double(captured.image.width) / Double(width)]
+        case "batch": return try await batch(request)
         case "changes":
             if request["stop"] as? Bool == true { closeChangeWatch(); return ["stopped": true] }
             try requireAX()
@@ -922,10 +1001,9 @@ struct SavedElement {
         case "detect": return try await detect(request)
         case "detectImage": return try await detect(request, fromFile: true)
         case "execute":
-            lastInput = Date()
-            if let action = request["action"] as? [String: Any], action["kind"] as? String == "visualClick" { return try await executeVisual(request) }
-            let result = try execute(request)
-            try await Task.sleep(nanoseconds: 150_000_000)
+            let seen = watchChanges()
+            let result = try await perform(request)
+            await settle(after: seen, milliseconds: 150)
             return result
         case "screenshot": return try await screenshot(request)
         case "previewFrame":
@@ -949,7 +1027,7 @@ struct SavedElement {
             }
             return try await windowPreview!.next(after: after)
         case "previewStop": closePreview(); return ["stopped": true]
-        case "cancel": generation = ""; refs.removeAll(); captureFrame = nil; return ["cancelled": true]
+        case "cancel": holdRefs = false; invalidate(); return ["cancelled": true]
         default: throw DriverFailure(code: "InvalidRequest", message: "Unknown method.")
         }
     }

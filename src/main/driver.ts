@@ -12,7 +12,7 @@ const Envelope = Schema.Struct({
   error: Schema.optional(Schema.Struct({ code: Schema.String, message: Schema.String, delivery: Schema.String })),
 });
 
-const reads = new Set(['apps', 'changes', 'installedApps', 'previewFrame', 'screenshot', 'snapshot', 'status', 'windows']);
+const reads = new Set(['apps', 'captureWindow', 'changes', 'installedApps', 'observe', 'previewFrame', 'screenshot', 'snapshot', 'status', 'windows']);
 
 export class DesktopDriver extends Context.Service<DesktopDriver, {
   request(method: string, args?: Record<string, unknown>): Effect.Effect<unknown, DriverError>;
@@ -64,8 +64,8 @@ export const driverLayer = (binary: string, args: readonly string[] = []) => Lay
       yield* Queue.offer(input, new TextEncoder().encode(wire + '\n'));
       return yield* Deferred.await(deferred);
     }).pipe(
-      Effect.timeout(method === 'detect' || method === 'detectImage' ? '90 seconds' : '12 seconds'),
-      Effect.catchTag('TimeoutError', () => Effect.fail(new DriverError({ code: 'DriverTimeout', message: reads.has(method) ? 'The app did not answer in time. No input was sent.' : 'Driver timed out; the last action may have been delivered.', delivery: method === 'execute' ? 'unknown' : 'notDispatched' }))),
+      Effect.timeout(method === 'detect' || method === 'detectImage' ? '90 seconds' : method === 'batch' ? '60 seconds' : '12 seconds'),
+      Effect.catchTag('TimeoutError', () => Effect.fail(new DriverError({ code: 'DriverTimeout', message: reads.has(method) ? 'The app did not answer in time. No input was sent.' : 'Driver timed out; the last action may have been delivered.', delivery: method === 'execute' || method === 'batch' ? 'unknown' : 'notDispatched' }))),
       Effect.ensuring(Effect.sync(() => { pending.delete(id); })),
     );
   });
