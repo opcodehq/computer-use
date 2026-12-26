@@ -229,6 +229,29 @@ access: a process cannot detect a memory clone without the host lifecycle signal
 Never bake running grants or recorders into a template. Old grants do not survive
 a cold broker restart. No cloud provider credentials are read by Opcode.
 
+### Walkthroughs
+
+A walkthrough is a recording with chapters, for a person to review instead of
+repeating the work by hand. Linux only.
+
+| Method | Arguments |
+| --- | --- |
+| `walkthrough.start` | `title`, `target`, `fps` 2–30 (default 12), `idleMs` 0–60000 (default 800; 0 keeps still time), `minChapterMs` 0–10000 (default 1500), `maxSeconds` (default 600), `maxBytes` (default 200 MB). |
+| `walkthrough.step` | `title`. Starts a chapter at this moment. |
+| `walkthrough.check` | `passed`, optional `note` and `title`. Marks the current chapter, or adds one when titled. |
+| `walkthrough.stop` | Optional `directory`: an existing absolute directory owned by this user, for copies of the files. Needs `recording-read` as well. |
+
+Chapter times are positions in the video. Once the screen has been still for
+`idleMs`, frames stop being added until something changes; a blinking text
+caret does not count as a change. A chapter shorter than `minChapterMs` holds its
+last picture so a person can follow; the caller does not wait for that time. `maxSeconds` therefore limits the video, and
+the recording itself may stay open for two hours. A pass or a fail is the
+agent's own judgement, and the files say so.
+
+Stop returns an MP4 with the chapters embedded, a JSON chapter list and an HTML
+player that needs the MP4 beside it. `recording.delete` removes all three from
+the broker's directory, not copies made in `directory`.
+
 ## Provider qualification
 
 Boat: discover its existing X display, authority path and UID; keep its existing

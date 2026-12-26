@@ -4,7 +4,12 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { X11Session } from "../linux/x11-session.js";
-import { samplePPM, ppmToPNG } from "../linux/capture.js";
+import {
+  encodeFrame,
+  type ImageOptions,
+  parsePPM,
+  samplePPM,
+} from "../linux/capture.js";
 import { type Action, failure, type Target } from "./protocol.js";
 
 const exec = promisify(execFile);
@@ -34,9 +39,16 @@ export interface DesktopBackend {
     x: number;
     y: number;
   }>;
-  capture(target: Target): Promise<{
+  capture(
+    target: Target,
+    options?: ImageOptions,
+  ): Promise<{
     geometry: Geometry;
+    /** The encoded image. PNG unless `mimeType` says otherwise. */
     png: Buffer;
+    mimeType?: "image/png" | "image/jpeg";
+    /** Image size when it is smaller than the target. */
+    image?: { width: number; height: number };
     ppm: Buffer;
     sample: Buffer;
     focus?: number;
@@ -49,6 +61,8 @@ export interface DesktopBackend {
     focus: number;
     displayGeometry: Geometry;
   }>;
+  /** How long the screen has been still, or undefined when that is unknown. */
+  quiet?(): Promise<{ count: number; quietMs: number } | undefined>;
   close?(): void;
   prepareAction(action: Action): Promise<Action>;
   input(target: Target, action: Action, signal: AbortSignal): Promise<void>;
@@ -172,10 +186,19 @@ export class X11Backend implements DesktopBackend {
       y: number;
     };
   }
-  private async frame(target: Target, sampleOnly: boolean) {
+  async quiet(): Promise<{ count: number; quietMs: number } | undefined> {
+    const value = JSON.parse((await this.run(["changes"])).toString()) as {
+      supported: boolean;
+      count: number;
+      quietMs: number;
+    };
+    return value.supported ? value : undefined;
+  }
+  private async frame(target: Target, sampleOnly: boolean, maxEdge = 0) {
     const raw = await this.run([
       sampleOnly ? "sample" : "frame",
       target.kind === "display" ? "root" : String(target.id),
+      ...(maxEdge ? [String(maxEdge)] : []),
     ]);
     const line = raw.indexOf(10);
     if (line < 0 || line > 4096)
@@ -198,16 +221,31 @@ export class X11Backend implements DesktopBackend {
     const frame = await this.frame(target, true);
     return { ...frame, sample: frame.payload };
   }
-  async capture(target: Target): ReturnType<DesktopBackend["capture"]> {
-    const frame = await this.frame(target, false),
+  async capture(
+    target: Target,
+    options: ImageOptions = {},
+  ): ReturnType<DesktopBackend["capture"]> {
+    const maxEdge = options.maxEdge ?? 0;
+    const frame = await this.frame(target, false, maxEdge),
       started = performance.now();
-    const sample = samplePPM(frame.payload),
-      png = ppmToPNG(frame.payload);
+    // A scaled reply leads with the full-resolution grid that input checks compare.
+    const grid = maxEdge ? 64 * 48 * 3 : 0,
+      ppm = frame.payload.subarray(grid);
+    const sample = grid
+        ? Buffer.from(frame.payload.subarray(0, grid))
+        : samplePPM(ppm),
+      { width, height } = parsePPM(ppm),
+      encoded =
+        options.format === "raw"
+          ? { data: Buffer.alloc(0), mimeType: "image/png" as const }
+          : await encodeFrame(ppm, options.format);
     return {
       ...frame,
-      ppm: frame.payload,
+      ppm,
       sample,
-      png,
+      png: encoded.data,
+      mimeType: encoded.mimeType,
+      image: { width, height },
       timings: {
         captureMs: frame.captureMs,
         encodeAndSampleMs: performance.now() - started,

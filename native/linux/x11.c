@@ -15,6 +15,7 @@
 #include <stdint.h>
 #include <errno.h>
 #include <arpa/inet.h>
+#include <dlfcn.h>
 static FILE *output;
 #define printf(...) fprintf(output, __VA_ARGS__)
 #define putchar(c) fputc(c,output)
@@ -29,7 +30,31 @@ static unsigned char heldKeys[256],heldButtons[8];
 static void cancelInput(int sig) { (void)sig; cancelled=1; }
 static void releaseInput(void) { if(!d)return;for(int k=0;k<256;k++)if(heldKeys[k])XTestFakeKeyEvent(d,k,False,CurrentTime);for(int b=1;b<8;b++)if(heldButtons[b])XTestFakeButtonEvent(d,b,False,CurrentTime);XSync(d,False); }
 
-static int fail(Display *display, XErrorEvent *e) { fprintf(stderr,"X11 operation failed (%d)\n",e->error_code); exit(2); }
+/* A window can close between any two requests. One failed request must not end
+   the session, and exiting inside an Xlib error handler deadlocks on its lock. */
+static int xfailed;
+static int fail(Display *display, XErrorEvent *e) { (void)display;fprintf(stderr,"X11 operation failed (%d)\n",e->error_code);xfailed=1;return 0; }
+/* What changed on screen, from the server's own damage reports. The library is
+   opened at run time: every graphical app already brings it, so no new package
+   is needed to build, and without it the caller falls back to sampling pixels. */
+static int damageEvent=-1;
+static XID damage;
+static void (*damageSubtract)(Display *,XID,XID,XID);
+static unsigned long damageCount;
+static long long damageAt;
+static long long nanos(void);
+static int watchDamage(void) {
+ static int tried;if(tried)return damage!=0;tried=1;
+ void *library=dlopen("libXdamage.so.1",RTLD_NOW|RTLD_LOCAL);if(!library)return 0;
+ int (*query)(Display *,int *,int *)=(int(*)(Display *,int *,int *))dlsym(library,"XDamageQueryExtension");
+ int (*version)(Display *,int *,int *)=(int(*)(Display *,int *,int *))dlsym(library,"XDamageQueryVersion");
+ XID (*create)(Display *,Drawable,int)=(XID(*)(Display *,Drawable,int))dlsym(library,"XDamageCreate");
+ damageSubtract=(void(*)(Display *,XID,XID,XID))dlsym(library,"XDamageSubtract");
+ int event,error,major=1,minor=1;
+ if(!query||!version||!create||!damageSubtract||!query(d,&event,&error)||!version(d,&major,&minor))return 0;
+ damage=create(d,DefaultRootWindow(d),3 /* XDamageReportNonEmpty */);damageEvent=event;damageAt=nanos();XSync(d,False);
+ return damage!=0;
+}
 static void quote(const char *s) { putchar('"');for(;s&&*s;s++){unsigned char c=*s;if(c=='"'||c=='\\')putchar('\\');if(c>=32)putchar(c);}putchar('"'); }
 static unsigned long prop(Window w,const char *name) {Atom t;int f;unsigned long n,left;unsigned char *v=NULL;unsigned long result=0;if(XGetWindowProperty(d,w,XInternAtom(d,name,False),0,1,False,AnyPropertyType,&t,&f,&n,&left,&v)==Success&&v&&n&&f==32)result=*(unsigned long*)v;if(v)XFree(v);return result;}
 static Window focusOwner(Window focus){Window probe=focus;for(int i=0;i<32&&probe>1;i++){if(prop(probe,"_NET_WM_PID"))return probe;Window root,parent,*children=NULL;unsigned count;if(!XQueryTree(d,probe,&root,&parent,&children,&count))break;if(children)XFree(children);if(parent==root)return probe;probe=parent;}return focus;}
@@ -62,9 +87,12 @@ static int typePrintable(const char *text) {
  }
  return 1;
 }
+/* Every part must be on this keyboard before any of it is pressed. */
+static int strokeKnown(const char *spec) {char copy[128];if(strlen(spec)>=sizeof(copy))return 0;strcpy(copy,spec);int n=0;char *save;for(char *part=strtok_r(copy,"+",&save);part;part=strtok_r(NULL,"+",&save)){KeySym sym=XStringToKeysym(part);if(sym==NoSymbol||!XKeysymToKeycode(d,sym)||++n>8)return 0;}return n>0;}
 static void stroke(const char *spec) {char copy[128];if(strlen(spec)>=sizeof(copy))exit(2);strcpy(copy,spec);KeySym modifiers[8];int n=0;char *save,*part=strtok_r(copy,"+",&save);while(part){char *next=strtok_r(NULL,"+",&save);KeySym sym=XStringToKeysym(part);if(sym==NoSymbol)exit(2);if(next){if(n==8)exit(2);modifiers[n++]=sym;key(sym,True);}else{key(sym,True);key(sym,False);}part=next;}while(n)key(modifiers[--n],False);XSync(d,False);}
 
 static int background;
+#define DRAG_STEP_US 14000
 static void move(Window w, int x, int y, unsigned int state) {
   Window child; int rx,ry;
   XTranslateCoordinates(d,w,DefaultRootWindow(d),x,y,&rx,&ry,&child);
@@ -109,9 +137,9 @@ static void pixels(XImage *im) {
  printf("P6\n%d %d\n255\n",im->width,im->height);
  for(int y=0;y<im->height;y++){for(int x=0;x<im->width;x++)rgb(im,x,y,row+x*3);if(fwrite(row,1,size,output)!=size)exit(2);}free(row);
 }
-static void clipboardEvents(void) {
+static void pumpEvents(void) {
  while(XPending(d)) {
-  XEvent event;XNextEvent(d,&event);if(event.type!=SelectionRequest||!clipboardText)continue;
+  XEvent event;XNextEvent(d,&event);if(event.type==damageEvent){damageCount++;damageAt=nanos();continue;}if(event.type!=SelectionRequest||!clipboardText)continue;
   XSelectionRequestEvent *r=&event.xselectionrequest;XEvent reply={0};reply.xselection.type=SelectionNotify;reply.xselection.display=d;
   reply.xselection.requestor=r->requestor;reply.xselection.selection=r->selection;reply.xselection.target=r->target;reply.xselection.time=r->time;
   Atom property=r->property==None?r->target:r->property,targets=XInternAtom(d,"TARGETS",False),utf8=XInternAtom(d,"UTF8_STRING",False);
@@ -120,26 +148,57 @@ static void clipboardEvents(void) {
   XSendEvent(d,r->requestor,False,0,&reply);XFlush(d);
  }
 }
-static int frame(Window w,int sampleOnly) {
- long long started=nanos();XWindowAttributes a,root,after,rootAfter;Window child,focus;int revert,x,y;
+/* Box average, so small text stays readable. */
+static void scaled(XImage *im,int width,int height) {
+ int *column=malloc(sizeof(int)*im->width);uint32_t *sum=malloc(sizeof(uint32_t)*width*3),*across=calloc(width,sizeof(uint32_t));unsigned char *row=malloc((size_t)width*3);
+ if(!column||!sum||!across||!row)exit(2);
+ for(int x=0;x<im->width;x++){column[x]=(int)((long)x*width/im->width);across[column[x]]++;}
+ printf("P6\n%d %d\n255\n",width,height);
+ for(int y=0,sy=0;y<height;y++){
+  int end=(int)(((long)(y+1)*im->height+height-1)/height),lines=0;if(end>im->height)end=im->height;
+  memset(sum,0,sizeof(uint32_t)*width*3);
+  for(;sy<end;sy++,lines++)for(int x=0;x<im->width;x++){unsigned char c[3];rgb(im,x,sy,c);uint32_t *to=sum+column[x]*3;to[0]+=c[0];to[1]+=c[1];to[2]+=c[2];}
+  if(!lines)exit(2);
+  for(int x=0;x<width;x++){uint32_t n=across[x]*lines;for(int b=0;b<3;b++)row[x*3+b]=(sum[x*3+b]+n/2)/n;}
+  if(fwrite(row,1,(size_t)width*3,output)!=(size_t)width*3)exit(2);
+ }
+ free(column);free(sum);free(across);free(row);
+}
+static void sampleGrid(XImage *im) { unsigned char sample[64*48*3];for(int sy=0;sy<48;sy++)for(int sx=0;sx<64;sx++)rgb(im,sx*im->width/64,sy*im->height/48,sample+(sy*64+sx)*3);fwrite(sample,1,sizeof(sample),output); }
+/* The picture and its facts must describe one moment. -1 means something moved
+   while looking, which is ordinary (a click hands focus over): look again. */
+/* With maxEdge the reply holds the full-resolution sample grid, then the smaller image. */
+static int frameOnce(Window w,int sampleOnly,int maxEdge) {
+ long long started=nanos();XWindowAttributes a,root,after,rootAfter;Window child,focus=0;int revert,x=0,y=0;
  if(!XGetWindowAttributes(d,w,&a)||a.visual->class!=TrueColor||a.map_state!=IsViewable||!XGetWindowAttributes(d,DefaultRootWindow(d),&root)||a.width<1||a.height<1||a.width>8192||a.height>8192||(long)a.width*a.height>24000000)return 2;
  XTranslateCoordinates(d,w,DefaultRootWindow(d),0,0,&x,&y,&child);XGetInputFocus(d,&focus,&revert);
  XImage *im=XGetImage(d,w,0,0,a.width,a.height,AllPlanes,ZPixmap);if(!im)return 2;long long captured=nanos();
- Window focusAfter;XGetInputFocus(d,&focusAfter,&revert);
- int ax,ay;XTranslateCoordinates(d,w,DefaultRootWindow(d),0,0,&ax,&ay,&child);
- if(!XGetWindowAttributes(d,w,&after)||!XGetWindowAttributes(d,DefaultRootWindow(d),&rootAfter)||after.map_state!=IsViewable||after.width!=a.width||after.height!=a.height||ax!=x||ay!=y||root.width!=rootAfter.width||root.height!=rootAfter.height||focus!=focusAfter){XDestroyImage(im);return 2;}
+ Window focusAfter=0;XGetInputFocus(d,&focusAfter,&revert);
+ int ax=0,ay=0;XTranslateCoordinates(d,w,DefaultRootWindow(d),0,0,&ax,&ay,&child);
+ if(!XGetWindowAttributes(d,w,&after)||!XGetWindowAttributes(d,DefaultRootWindow(d),&rootAfter)||after.map_state!=IsViewable||after.width!=a.width||after.height!=a.height||ax!=x||ay!=y||root.width!=rootAfter.width||root.height!=rootAfter.height||focus!=focusAfter){XDestroyImage(im);return -1;}
  printf("{\"geometry\":{\"id\":%lu,\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d},\"displayGeometry\":{\"id\":%lu,\"x\":0,\"y\":0,\"width\":%d,\"height\":%d},\"focus\":%lu,\"captureMs\":%.3f}\n",w,x,y,a.width,a.height,DefaultRootWindow(d),root.width,root.height,focus,(captured-started)/1000000.0);
- if(sampleOnly){unsigned char sample[64*48*3];for(int sy=0;sy<48;sy++)for(int sx=0;sx<64;sx++)rgb(im,sx*a.width/64,sy*a.height/48,sample+(sy*64+sx)*3);fwrite(sample,1,sizeof(sample),output);}else pixels(im);
+ int edge=a.width>a.height?a.width:a.height;
+ if(sampleOnly)sampleGrid(im);
+ else if(maxEdge<=0)pixels(im);
+ else {sampleGrid(im);if(edge<=maxEdge)pixels(im);else {int width=(int)(((long)a.width*maxEdge+edge/2)/edge),height=(int)(((long)a.height*maxEdge+edge/2)/edge);scaled(im,width<1?1:width,height<1?1:height);}}
  XDestroyImage(im);return 0;
 }
+static int frame(Window w,int sampleOnly,int maxEdge) {int status=-1;for(int i=0;i<4&&status<0;i++){if(i)usleep(8000);status=frameOnce(w,sampleOnly,maxEdge);}return status<0?2:status;}
 static int dispatch(int argc,char **argv){first=1;
+ if(!strcmp(argv[1],"changes")){
+  /* Time since the screen last changed. Reading it re-arms the report. */
+  int supported=watchDamage();if(supported){XSync(d,False);unsigned long before=damageCount;pumpEvents();if(damageCount!=before){damageSubtract(d,damage,None,None);XSync(d,False);}}
+  printf("{\"supported\":%s,\"count\":%lu,\"quietMs\":%.1f}\n",supported?"true":"false",damageCount,supported?(nanos()-damageAt)/1000000.0:0.0);
+  return 0;
+ }
  if(!strcmp(argv[1],"display")){XWindowAttributes a;XGetWindowAttributes(d,DefaultRootWindow(d),&a);printf("{\"id\":%lu,\"width\":%d,\"height\":%d,\"screen\":%d}\n",DefaultRootWindow(d),a.width,a.height,DefaultScreen(d));}
  else if(!strcmp(argv[1],"state")){Window focus,root,child;int revert,x,y,wx,wy;unsigned mask;XGetInputFocus(d,&focus,&revert);XQueryPointer(d,DefaultRootWindow(d),&root,&child,&x,&y,&wx,&wy,&mask);printf("{\"focus\":%lu,\"x\":%d,\"y\":%d,\"appClass\":",focus,x,y);XClassHint hint={0};Window probe=focus;for(int i=0;i<5&&probe>1;i++){if(XGetClassHint(d,probe,&hint))break;Window pr,pa,*ch=NULL;unsigned n;if(!XQueryTree(d,probe,&pr,&pa,&ch,&n))break;if(ch)XFree(ch);probe=pa;}quote(hint.res_class?hint.res_class:"");printf(",\"focusWindow\":%lu}\n",focusOwner(focus));if(hint.res_name)XFree(hint.res_name);if(hint.res_class)XFree(hint.res_class);}
  else if(!strcmp(argv[1],"list")){putchar('[');list(DefaultRootWindow(d),0);puts("]");}
- else if(argc>=3){Window w=!strcmp(argv[2],"root")?DefaultRootWindow(d):strtoul(argv[2],NULL,10);XWindowAttributes a;if(!XGetWindowAttributes(d,w,&a)||a.map_state!=IsViewable)return 2;
- if(!strcmp(argv[1],"frame")||!strcmp(argv[1],"sample"))return frame(w,!strcmp(argv[1],"sample"));
+ else if(argc>=3){Window w=!strcmp(argv[2],"root")?DefaultRootWindow(d):strtoul(argv[2],NULL,10);XWindowAttributes a;if(!XGetWindowAttributes(d,w,&a)||a.map_state!=IsViewable)return 4;
+ if(!strcmp(argv[1],"frame")||!strcmp(argv[1],"sample"))return frame(w,!strcmp(argv[1],"sample"),argc==4?atoi(argv[3]):0);
  else if(!strcmp(argv[1],"capture")){if(a.visual->class!=TrueColor)return 2;if(a.width>8192||a.height>8192||(long)a.width*a.height>24000000)return 2;XImage *im=XGetImage(d,w,0,0,a.width,a.height,AllPlanes,ZPixmap);if(!im)return 2;pixels(im);XDestroyImage(im);}
- else {if(!background && w!=DefaultRootWindow(d)){if(prop(DefaultRootWindow(d),"_NET_SUPPORTING_WM_CHECK")){XEvent event={0};event.xclient.type=ClientMessage;event.xclient.window=w;event.xclient.message_type=XInternAtom(d,"_NET_ACTIVE_WINDOW",False);event.xclient.format=32;event.xclient.data.l[0]=2;event.xclient.data.l[1]=CurrentTime;XSendEvent(d,DefaultRootWindow(d),False,SubstructureRedirectMask|SubstructureNotifyMask,&event);XFlush(d);}XRaiseWindow(d,w);XSetInputFocus(d,w,RevertToParent,CurrentTime);XSync(d,False);}
+ else {if(!strcmp(argv[1],"key")&&argc==4&&!strokeKnown(argv[3]))return 5;
+ if(!background && w!=DefaultRootWindow(d)){if(prop(DefaultRootWindow(d),"_NET_SUPPORTING_WM_CHECK")){XEvent event={0};event.xclient.type=ClientMessage;event.xclient.window=w;event.xclient.message_type=XInternAtom(d,"_NET_ACTIVE_WINDOW",False);event.xclient.format=32;event.xclient.data.l[0]=2;event.xclient.data.l[1]=CurrentTime;XSendEvent(d,DefaultRootWindow(d),False,SubstructureRedirectMask|SubstructureNotifyMask,&event);XFlush(d);}XRaiseWindow(d,w);XSetInputFocus(d,w,RevertToParent,CurrentTime);XSync(d,False);}
  if((!strcmp(argv[1],"click")||!strcmp(argv[1],"doubleClick")||!strcmp(argv[1],"rightClick")||!strcmp(argv[1],"hover")||!strcmp(argv[1],"drag"))&&argc>=5){
    int x=atoi(argv[3]),y=atoi(argv[4]),tx=x,ty=y;
    if(!strcmp(argv[1],"drag")){if(argc!=7)return 2;tx=atoi(argv[5]);ty=atoi(argv[6]);}
@@ -152,11 +211,11 @@ static int dispatch(int argc,char **argv){first=1;
      for(int i=0;i<repeats&&!cancelled;i++){
        button(w,x,y,number,True,0);
        if(!strcmp(argv[1],"drag")){
-         XSync(d,False);usleep(150000);
+         XSync(d,False);usleep(60000);
          /* Native toolkit drag-and-drop needs time to enter its drag loop and
             negotiate the final target before button release. */
-         for(int step=1;step<=24&&!cancelled;step++){move(w,x+(tx-x)*step/24,y+(ty-y)*step/24,Button1Mask);XSync(d,False);usleep(80000);}
-         if(!cancelled)usleep(250000);
+         for(int step=1;step<=24&&!cancelled;step++){move(w,x+(tx-x)*step/24,y+(ty-y)*step/24,Button1Mask);XSync(d,False);usleep(DRAG_STEP_US);}
+         if(!cancelled)usleep(120000);
        }
        button(w,tx,ty,number,False,number==1?Button1Mask:Button3Mask);XSync(d,False);
        if(repeats>1)usleep(70000);
@@ -164,7 +223,7 @@ static int dispatch(int argc,char **argv){first=1;
    }
  }
  else if(!strcmp(argv[1],"focus")){if(w==DefaultRootWindow(d))return 2;}
- else if((!strcmp(argv[1],"keyDown")||!strcmp(argv[1],"keyUp"))&&argc==4){KeySym sym=XStringToKeysym(argv[3]);KeyCode code=XKeysymToKeycode(d,sym);if(!code||background)return 2;XTestFakeKeyEvent(d,code,!strcmp(argv[1],"keyDown"),CurrentTime);if(persistent)heldKeys[code]=!strcmp(argv[1],"keyDown");}
+ else if((!strcmp(argv[1],"keyDown")||!strcmp(argv[1],"keyUp"))&&argc==4){KeySym sym=XStringToKeysym(argv[3]);KeyCode code=sym==NoSymbol?0:XKeysymToKeycode(d,sym);if(!code)return 5;if(background)return 2;XTestFakeKeyEvent(d,code,!strcmp(argv[1],"keyDown"),CurrentTime);if(persistent)heldKeys[code]=!strcmp(argv[1],"keyDown");}
  else if((!strcmp(argv[1],"buttonDown")||!strcmp(argv[1],"buttonUp"))&&argc==4){int b=atoi(argv[3]);if(b<1||b>3||background)return 2;XTestFakeButtonEvent(d,b,!strcmp(argv[1],"buttonDown"),CurrentTime);if(persistent)heldButtons[b]=!strcmp(argv[1],"buttonDown");}
  else if(!strcmp(argv[1],"key")&&argc==4){if(background)return 2;stroke(argv[3]);}
  else if((!strcmp(argv[1],"scroll")||!strcmp(argv[1],"scrollX"))&&argc==4){if(background)return 2;int amount=atoi(argv[3]);if(amount < -30||amount>30)return 2;for(int i=0;i<abs(amount)&&!cancelled;i++){XTestFakeButtonEvent(d,!strcmp(argv[1],"scrollX")?(amount>0?7:6):(amount>0?5:4),True,CurrentTime);XTestFakeButtonEvent(d,!strcmp(argv[1],"scrollX")?(amount>0?7:6):(amount>0?5:4),False,CurrentTime);}}
@@ -180,7 +239,7 @@ static int dispatch(int argc,char **argv){first=1;
    stroke(argc==5?argv[4]:"Control_L+v");
    long long started=nanos(),last=started;int wasDelivered=0;
    while(!cancelled && nanos()-started<3000000000LL){
-    clipboardEvents();if(clipboardDelivered&&!wasDelivered){last=nanos();wasDelivered=1;}
+    pumpEvents();if(clipboardDelivered&&!wasDelivered){last=nanos();wasDelivered=1;}
     if(clipboardDelivered&&(persistent||nanos()-last>300000000LL))break;
     fd_set fds;FD_ZERO(&fds);FD_SET(ConnectionNumber(d),&fds);struct timeval timeout={0,10000};select(ConnectionNumber(d)+1,&fds,NULL,NULL,&timeout);
    }
@@ -200,14 +259,14 @@ int main(int argc,char **argv){
  pid_t parent=getppid();if(prctl(PR_SET_PDEATHSIG,SIGTERM)==-1||getppid()!=parent)return 3;
  d=XOpenDisplay(NULL);if(!d){fprintf(stderr,"No X11 display\n");return 2;}XSetErrorHandler(fail);signal(SIGTERM,cancelInput);signal(SIGINT,cancelInput);signal(SIGPIPE,SIG_IGN);atexit(releaseInput);
  background=getenv("CU_INPUT_DELIVERY")&&!strcmp(getenv("CU_INPUT_DELIVERY"),"background");output=stdout;persistent=!strcmp(argv[1],"serve");
- if(!persistent){int status=dispatch(argc,argv);releaseInput();XCloseDisplay(d);d=NULL;return status;}
+ if(!persistent){int status=dispatch(argc,argv);releaseInput();if(xfailed&&!status)status=2;XCloseDisplay(d);d=NULL;return status;}
  while(!cancelled){
-  clipboardEvents();fd_set fds;FD_ZERO(&fds);FD_SET(0,&fds);FD_SET(ConnectionNumber(d),&fds);int max=ConnectionNumber(d);struct timeval wait={0,100000};int ready=select(max+1,&fds,NULL,NULL,&wait);if(ready<0){if(errno==EINTR)continue;break;}if(!FD_ISSET(0,&fds))continue;
+  pumpEvents();fd_set fds;FD_ZERO(&fds);FD_SET(0,&fds);FD_SET(ConnectionNumber(d),&fds);int max=ConnectionNumber(d);struct timeval wait={0,100000};int ready=select(max+1,&fds,NULL,NULL,&wait);if(ready<0){if(errno==EINTR)continue;break;}if(!FD_ISSET(0,&fds))continue;
   uint32_t len;if(!readAll(&len,4))break;len=ntohl(len);if(len<8||len>128000)break;unsigned char *body=malloc(len);if(!body||!readAll(body,len)){free(body);break;}
   uint32_t id,number;memcpy(&id,body,4);memcpy(&number,body+4,4);number=ntohl(number);char *args[17]={"cu-x11"};size_t offset=8;int valid=number>0&&number<=15;
   for(unsigned i=0;valid&&i<number;i++){uint32_t n;if(offset+4>len){valid=0;break;}memcpy(&n,body+offset,4);n=ntohl(n);offset+=4;if(n>32000||offset+n>len||memchr(body+offset,0,n)){valid=0;break;}args[i+1]=malloc(n+1);if(!args[i+1]){valid=0;break;}memcpy(args[i+1],body+offset,n);args[i+1][n]=0;offset+=n;}
   if(offset!=len)valid=0;
-  char *result=NULL;size_t size=0;output=open_memstream(&result,&size);if(!output)exit(2);int status=valid?dispatch(number+1,args):2;fclose(output);output=stdout;
+  char *result=NULL;size_t size=0;output=open_memstream(&result,&size);if(!output)exit(2);XSync(d,False);xfailed=0;int status=valid?dispatch(number+1,args):2;XSync(d,False);if(xfailed&&!status)status=2;fclose(output);output=stdout;
   uint32_t header[]={id,htonl(status),htonl(size)};int ok=size<=80000000&&fwrite(header,1,12,stdout)==12&&fwrite(result,1,size,stdout)==size&&fflush(stdout)==0;free(result);free(body);for(unsigned i=1;i<=15;i++)free(args[i]);if(!ok)break;
  }
  releaseInput();free(clipboardText);XCloseDisplay(d);d=NULL;return cancelled?3:0;

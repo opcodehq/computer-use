@@ -17,6 +17,8 @@ import {
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { failure, type Target } from "./protocol.js";
+import { parsePPM } from "../linux/capture.js";
+import { drawPointer, type Pointer } from "./walkthrough.js";
 export type Recording = {
   id: string;
   generation: string;
@@ -32,13 +34,33 @@ export type Recording = {
   error?: string;
   durationSeconds: number;
 };
-type Frame = { png: Buffer; geometry: { width: number; height: number } };
+type Frame = {
+  png: Buffer;
+  ppm?: Buffer;
+  geometry: { width: number; height: number; x?: number; y?: number };
+};
+export type RecordingOptions = {
+  fps: number;
+  maxBytes: number;
+  maxSeconds: number;
+  /** Stop writing frames once the screen has been still this long, so time the
+   * agent spends thinking is not in the video. Needs uncompressed frames. */
+  idleMs?: number;
+  /** Where the pointer is, in desktop coordinates, to draw it into each frame. */
+  pointer?: () => Promise<Pointer | undefined>;
+  /** A number that moves when the screen does. Lets a still screen go uncaptured. */
+  changes?: () => Promise<number | undefined>;
+};
+/** The longest a recording that cuts still time may stay open. */
+const wallLimitMs = 2 * 60 * 60 * 1000;
 export class Recorder {
   private active?: {
     info: Recording;
     process: ChildProcessWithoutNullStreams;
     timer?: ReturnType<typeof setTimeout>;
     started: number;
+    /** The newest frame, drawn without click rings, to hold a picture longer. */
+    last?: () => Buffer;
     busy: boolean;
     exit: Promise<void>;
     stopping: boolean;
@@ -116,11 +138,7 @@ export class Recorder {
     this.get(id);
     return join(this.directory, id + ".mp4");
   }
-  async start(
-    generation: string,
-    target: Target,
-    opts: { fps: number; maxBytes: number; maxSeconds: number },
-  ) {
+  async start(generation: string, target: Target, opts: RecordingOptions) {
     if (this.active || this.starting)
       throw failure("lease_conflict", "A recorder is already active.");
     this.starting = true;
@@ -135,7 +153,7 @@ export class Recorder {
   private async begin(
     generation: string,
     target: Target,
-    opts: { fps: number; maxBytes: number; maxSeconds: number },
+    opts: RecordingOptions,
   ) {
     if (!(await this.available()))
       throw failure(
@@ -145,6 +163,9 @@ export class Recorder {
     const first = await this.capture(target);
     const width = Math.ceil(first.geometry.width / 2) * 2,
       height = Math.ceil(first.geometry.height / 2) * 2;
+    // Uncompressed frames skip a PNG encode and decode per frame, and can be compared and drawn on.
+    const raw =
+      first.ppm && first.ppm.length > 16 ? parsePPM(first.ppm) : undefined;
     const info: Recording = {
       id: randomUUID(),
       generation,
@@ -170,12 +191,25 @@ export class Recorder {
         "-hide_banner",
         "-loglevel",
         "error",
-        "-f",
-        "image2pipe",
-        "-framerate",
-        String(info.fps),
-        "-vcodec",
-        "png",
+        ...(raw
+          ? [
+              "-f",
+              "rawvideo",
+              "-pix_fmt",
+              "rgb24",
+              "-video_size",
+              `${raw.width}x${raw.height}`,
+              "-framerate",
+              String(info.fps),
+            ]
+          : [
+              "-f",
+              "image2pipe",
+              "-framerate",
+              String(info.fps),
+              "-vcodec",
+              "png",
+            ]),
         "-i",
         "pipe:0",
         "-an",
@@ -184,7 +218,7 @@ export class Recorder {
         "-c:v",
         "libx264",
         "-preset",
-        "ultrafast",
+        raw ? "veryfast" : "ultrafast",
         "-tune",
         "zerolatency",
         "-g",
@@ -258,6 +292,7 @@ export class Recorder {
       exit,
       stopping: false,
       timer: undefined as ReturnType<typeof setTimeout> | undefined,
+      last: undefined as (() => Buffer) | undefined,
     };
     this.active = active;
     this.items.set(info.id, info);
@@ -287,25 +322,110 @@ export class Recorder {
       throw failure("quota_exceeded", "Cannot create recording metadata.");
     }
     let nextTick = performance.now();
+    let previous: Buffer | undefined,
+      older: Buffer | undefined,
+      previousPointer = "",
+      changedAt = performance.now(),
+      missedSince: number | undefined,
+      still: { count: number; pointer: string } | undefined;
+    const pointerKey = (p: Pointer | undefined) =>
+      p
+        ? `${Math.round(p.x)},${Math.round(p.y)},${p.clicks.map((c) => Math.round(c.ageMs / 40)).join()}`
+        : "";
+    /** One uncompressed frame, or nothing when the screen has been still too long. */
+    const compose = (frame: Frame, pointer: Pointer | undefined) => {
+      const { width, height, pixels } = parsePPM(frame.ppm!);
+      if (width !== raw!.width || height !== raw!.height) {
+        info.dropped++; // The window changed size; the encoder cannot follow.
+        return undefined;
+      }
+      const at = pointer
+        ? {
+            x: pointer.x - (frame.geometry.x ?? 0),
+            y: pointer.y - (frame.geometry.y ?? 0),
+            clicks: pointer.clicks.map((c) => ({
+              ...c,
+              x: c.x - (frame.geometry.x ?? 0),
+              y: c.y - (frame.geometry.y ?? 0),
+            })),
+          }
+        : undefined;
+      const key = pointerKey(pointer);
+      // A blinking text caret flips the screen between two states forever. That is
+      // not activity; anything new, or the pointer moving, is.
+      if (!previous || !pixels.equals(previous)) {
+        if (!previous || !older || !pixels.equals(older))
+          changedAt = performance.now();
+        older = previous;
+        previous = pixels;
+      }
+      if (key !== previousPointer) changedAt = performance.now();
+      previousPointer = key;
+      if (opts.idleMs && performance.now() - changedAt > opts.idleMs)
+        return undefined;
+      active.last = () => {
+        const held = Buffer.from(pixels);
+        if (at) drawPointer(held, width, height, { ...at, clicks: [] });
+        return held;
+      };
+      const drawn = Buffer.from(pixels);
+      if (at) drawPointer(drawn, width, height, at);
+      return drawn;
+    };
     const tick = async (initial?: Frame) => {
       if (this.active !== active || active.stopping) return;
-      if (Date.now() - active.started >= info.maxSeconds * 1000) {
+      // With still time cut, the limit is on the video: an agent may think for longer than it films.
+      if (
+        info.durationSeconds >= info.maxSeconds ||
+        Date.now() - active.started >=
+          (opts.idleMs ? wallLimitMs : info.maxSeconds * 1000)
+      ) {
         void this.stop(info.id);
         return;
       }
       try {
         if (info.state === "recording") {
           active.busy = true;
-          const frame = initial ?? (await this.capture(target));
+          // Ask what changed before looking: a still screen then costs no capture.
+          const pointer = raw
+              ? await opts.pointer?.().catch(() => undefined)
+              : undefined,
+            count =
+              raw && opts.idleMs
+                ? await opts.changes?.().catch(() => undefined)
+                : undefined;
+          const unchanged =
+            still !== undefined &&
+            still.count === count &&
+            still.pointer === pointerKey(pointer);
+          const frame = unchanged
+            ? undefined
+            : (initial ??
+              (await this.capture(target).catch((error) => {
+                // One missed frame is not the end of the recording; a dead display is.
+                missedSince ??= performance.now();
+                if (performance.now() - missedSince > 2000) throw error;
+                info.dropped++;
+                return undefined;
+              })));
+          if (frame) missedSince = undefined;
           if (
+            frame &&
             this.active === active &&
             !active.stopping &&
             info.state === "recording"
           ) {
-            if (process.stdin.writableLength > frame.png.length * 2)
+            const data = raw ? compose(frame, pointer) : frame.png;
+            still =
+              raw && !data && count !== undefined
+                ? { count, pointer: pointerKey(pointer) }
+                : undefined;
+            if (!data) {
+              /* Still screen: nothing to add. */
+            } else if (process.stdin.writableLength > data.length * 2)
               info.dropped++;
             else {
-              process.stdin.write(frame.png);
+              process.stdin.write(data);
               info.frames++;
               info.durationSeconds = info.frames / info.fps;
             }
@@ -356,6 +476,25 @@ export class Recorder {
     if (r.state === "paused") r.state = "recording";
     await this.save(r);
     return { ...r };
+  }
+  /** Repeats the newest frame until the video reaches `seconds`. This takes encoding
+   * time only, so whoever is recording does not wait for it to play. */
+  async hold(id: string, seconds: number) {
+    const r = this.get(id),
+      active = this.active;
+    if (active?.info.id !== id || !active.last) return;
+    const frame = active.last(),
+      input = active.process.stdin;
+    while (
+      r.state === "recording" &&
+      !active.stopping &&
+      input.writable &&
+      r.durationSeconds < Math.min(seconds, r.maxSeconds)
+    ) {
+      await new Promise<void>((done) => input.write(frame, () => done()));
+      r.frames++;
+      r.durationSeconds = r.frames / r.fps;
+    }
   }
   async stop(id: string) {
     const r = this.get(id),

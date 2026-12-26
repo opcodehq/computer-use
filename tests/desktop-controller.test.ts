@@ -521,3 +521,137 @@ test("sequence accepts focus changes within the same authorized top-level window
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+/** Two windows side by side, a delivered image at half size, and scriptable changes. */
+class BatchFixture extends Fixture {
+  layout = [
+    { id: 7, x: 0, y: 0, width: 300, height: 480 },
+    { id: 8, x: 300, y: 0, width: 340, height: 480 },
+  ];
+  owner = 7;
+  changes = 0;
+  onInput: (action: Action, index: number) => void = () => {};
+  override async windows() {
+    return this.layout.map((w) => ({ ...w }));
+  }
+  override async state() {
+    return { focus: 1, focusWindow: this.owner, x: 0, y: 0 };
+  }
+  override async quiet() {
+    return { count: this.changes, quietMs: 1000 };
+  }
+  override async capture(_t?: Target, image?: { maxEdge?: number }) {
+    const full = await super.capture();
+    return image?.maxEdge
+      ? { ...full, image: { width: 320, height: 240 } }
+      : full;
+  }
+  override async input(t: Target, a: Action, s: AbortSignal) {
+    await super.input(t, a, s);
+    this.changes++;
+    this.onInput(a, this.delivered.length - 1);
+  }
+}
+async function batchCase(
+  run: (
+    backend: BatchFixture,
+    batch: (
+      steps: unknown[],
+      extra?: Record<string, unknown>,
+    ) => Promise<Record<string, any>>,
+    again: () => Promise<unknown>,
+  ) => Promise<void>,
+) {
+  const directory = await mkdtemp(join(tmpdir(), "cu-batch-")),
+    backend = new BatchFixture("", {}),
+    c = new DesktopController(backend, "one", directory);
+  await c.init();
+  try {
+    const grant = c.authority.issue("agent", [...scopes], 60000),
+      lease = (await c.call(request("acquire"), grant)) as { id: string };
+    let last: Request | undefined;
+    await run(
+      backend,
+      async (steps, extra = {}) => {
+        const image = { maxEdge: 320 };
+        const seen = (await c.call(request("observe", { image }), grant)) as {
+          observationId: string;
+        };
+        last = request("batch", {
+          leaseId: lease.id,
+          observationId: seen.observationId,
+          steps,
+          image,
+          ...extra,
+        });
+        return (await c.call(last, grant)) as Record<string, any>;
+      },
+      () => c.call(last!, grant),
+    );
+  } finally {
+    await c.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+const click = (x: number, y: number) => ({ action: { kind: "click", x, y } });
+const type = (text: string) => ({ action: { kind: "text", text } });
+
+test("a batch maps points from the smaller image, runs in order and returns the result", async () => {
+  await batchCase(async (backend, batch, again) => {
+    const result = await batch([click(10, 20), type("Ada"), click(100, 20)]);
+    assert.equal(result.status, "completed");
+    assert.deepEqual(
+      backend.delivered.map((a) => ("x" in a ? [a.x, a.y] : a.kind)),
+      [[21, 41], "text", [201, 41]],
+    );
+    assert.equal(result.observation.image.width, 320);
+    assert.equal(result.observation.imageToDesktop.scaleX, 2);
+    // The same request again is a receipt: no second delivery, no stale pixels.
+    const repeat = (await again()) as Record<string, any>;
+    assert.equal(repeat.status, "completed");
+    assert.equal(repeat.observation, undefined);
+    assert.equal(backend.delivered.length, 3);
+  });
+});
+test("a batch stops before a covered point, keeps control and says where to continue", async () => {
+  await batchCase(async (backend, batch) => {
+    backend.onInput = (_a, index) => {
+      if (index === 0)
+        backend.layout.push({ id: 9, x: 150, y: 0, width: 100, height: 100 });
+    };
+    const result = await batch([click(10, 20), click(100, 20), type("no")]);
+    assert.equal(result.status, "stopped");
+    assert.equal(result.completed, 1);
+    assert.equal(result.stopped.delivery, "notDispatched");
+    assert.equal(backend.delivered.length, 1);
+    backend.onInput = () => {};
+    // Still holds the lease: the next batch works without acquiring again.
+    assert.equal((await batch([click(100, 20)])).status, "completed");
+  });
+});
+test("a batch types into a window it clicked, and never into one it did not", async () => {
+  await batchCase(async (backend, batch) => {
+    backend.onInput = (a) => {
+      if (a.kind === "click") backend.owner = a.x >= 300 ? 8 : 7;
+    };
+    const moved = await batch([click(200, 20), type("fine")]);
+    assert.equal(moved.status, "completed");
+    backend.onInput = () => {
+      backend.owner = 99;
+    };
+    const stolen = await batch([type("one"), type("two")]);
+    assert.equal(stolen.status, "stopped");
+    assert.equal(stolen.completed, 1);
+  });
+});
+test("batches refuse held input and points outside the image without sending anything", async () => {
+  await batchCase(async (backend, batch) => {
+    await assert.rejects(
+      batch([{ action: { kind: "keyDown", key: "Shift" } }]),
+    );
+    await assert.rejects(batch([click(10, 10), click(400, 10)]), {
+      code: "invalid_coordinates",
+    });
+    assert.equal(backend.delivered.length, 0);
+  });
+});

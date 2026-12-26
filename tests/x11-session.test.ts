@@ -2,7 +2,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { X11Session } from "../src/linux/x11-session.js";
-import { parsePPM, samplePPM, ppmToPNG } from "../src/linux/capture.js";
+import {
+  crc32,
+  encodeFrame,
+  parsePPM,
+  samplePPM,
+  ppmToPNG,
+} from "../src/linux/capture.js";
 const helper = resolve("tests/fixtures/x11-rpc.mjs");
 test("persistent native framing handles fragmented responses, unicode and serialized requests", async () => {
   const session = new X11Session(helper, process.env);
@@ -25,8 +31,27 @@ test("persistent native framing handles fragmented responses, unicode and serial
     session.close();
   }
 });
-test("cancellation and protocol mismatch poison the session without replay", async () => {
-  for (const mode of ["wait", "bad"]) {
+test("cancelling one request ends its helper, never replays it, and leaves the display usable", async () => {
+  const session = new X11Session(helper, process.env),
+    abort = new AbortController();
+  try {
+    const first = session.request(["wait"], abort.signal);
+    const queued = session.request(["after"]);
+    setTimeout(() => abort.abort(), 60);
+    await assert.rejects(first, { code: "cancelled", delivery: "unknown" });
+    // Whatever was already waiting runs on the next helper.
+    assert.deepEqual(JSON.parse((await queued).toString()), ["after"]);
+    assert.deepEqual(
+      session.timings.map((t) => t.operation),
+      ["after"],
+    );
+  } finally {
+    session.close();
+  }
+  await assert.rejects(session.request(["closed"]));
+});
+test("protocol mismatch poisons the session without replay", async () => {
+  for (const mode of ["bad"]) {
     const session = new X11Session(helper, process.env),
       abort = new AbortController();
     const first = session.request([mode], abort.signal);
@@ -86,4 +111,21 @@ test("installed apps honor XDG precedence and hidden overrides without opening X
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("frames encode to a valid PNG, and to JPEG when asked", async () => {
+  assert.equal(crc32(Buffer.from("123456789")), 0xcbf43926);
+  const ppm = Buffer.concat([
+    Buffer.from("P6\n16 8\n255\n"),
+    Buffer.alloc(16 * 8 * 3, 90),
+  ]);
+  const png = await encodeFrame(ppm);
+  assert.equal(png.mimeType, "image/png");
+  assert.deepEqual(png.data, ppmToPNG(ppm));
+  const jpeg = await encodeFrame(ppm, "jpeg");
+  // Installs without the image package answer with a PNG and label it as one.
+  assert.equal(
+    jpeg.data.readUInt16BE(0),
+    jpeg.mimeType === "image/jpeg" ? 0xffd8 : 0x8950,
+  );
 });

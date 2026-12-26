@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import assert from "node:assert/strict";
 import { X11Session } from "../src/linux/x11-session.ts";
-import { samplePPM } from "../src/linux/capture.ts";
+import { parsePPM, samplePPM } from "../src/linux/capture.ts";
 const dir = await mkdtemp(join(tmpdir(), "cu-x11-runtime-"));
 execFileSync("cc", [
   "tests/fixtures/desktop-scene.c",
@@ -63,11 +63,30 @@ try {
     sample.subarray(sample.indexOf(10) + 1),
     samplePPM(full.subarray(line + 1)),
   );
+  // A scaled reply leads with the same full-resolution grid, then the smaller image.
+  const small = await session.request(["frame", "root", "640"]),
+    body = small.subarray(small.indexOf(10) + 1);
+  assert.deepEqual(body.subarray(0, 9216), samplePPM(full.subarray(line + 1)));
+  const image = parsePPM(body.subarray(9216));
+  assert.deepEqual([image.width, image.height], [640, 450]);
+  // One refused request must not end the session for everyone after it.
+  await assert.rejects(session.request(["frame", "99999999"]), { code: "stale_observation" });
+  await assert.rejects(session.request(["key", "root", "NoSuchKey"]), { code: "invalid_request" });
+  await session.request(["display"]);
   await session.request(["focus", id]);
+  const changes = async () => JSON.parse((await session.request(["changes"])).toString());
+  const still = await changes();
   await session.request(["type", id, "Unicode hello 🦊 café", "Control_L+v"]);
   for (let i = 0; i < 100 && !log.includes("Unicode hello 🦊 café"); i++)
     await wait(10);
   assert.ok(log.includes("Unicode hello 🦊 café"), log);
+  if (still.supported) {
+    await wait(60);
+    const changed = await changes();
+    assert.ok(changed.count > still.count, "Redrawing must be reported as a change");
+    await wait(120);
+    assert.ok((await changes()).quietMs >= 100, "A still screen must be reported as quiet");
+  }
   const beforeKeys=log.length;
   const printable='AZaz09 !@#[]';
   await session.request(["type",id,printable,"Control_L+v"]);
@@ -87,6 +106,14 @@ try {
     down = true;
   }
   assert.ok(down, "Persistent keyDown must remain held");
+  // Interrupting one request releases held input and leaves the display usable.
+  const abort = new AbortController();
+  const drag = session.request(["drag", "root", "600", "600", "700", "700"], abort.signal);
+  setTimeout(() => abort.abort(), 100);
+  await assert.rejects(drag, { code: "cancelled" });
+  await session.request(["display"]);
+  execFileSync(join(dir, "keys"), [], { env });
+  await session.request(["keyDown", "root", "Shift_L"]);
   session.close();
   await wait(150);
   execFileSync(join(dir, "keys"), [], { env });
@@ -99,6 +126,9 @@ try {
       printableKeyboard: true,
       heldKeyReleaseOnDisconnect: true,
       noAutomaticReplay: true,
+      scaledFrames: true,
+      survivesRefusalAndInterruption: true,
+      changeReports: still.supported,
     }),
   );
 } finally {

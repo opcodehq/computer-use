@@ -80,6 +80,7 @@ for (const [dir, name] of [
       join(base, "native/linux/x11.c"),
       "-lX11",
       "-lXtst",
+      "-ldl",
       "-o",
       join(out, "baseline-x11"),
     ]);

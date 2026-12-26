@@ -1,13 +1,20 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { deflateSync } from "node:zlib";
+import * as zlib from "node:zlib";
+const { deflateSync } = zlib;
+const deflate = promisify(zlib.deflate);
 const exec = promisify(execFile);
-function crc32(bytes: Buffer) {
+const table = Uint32Array.from({ length: 256 }, (_, n) => {
+  for (let i = 0; i < 8; i++) n = (n >>> 1) ^ (n & 1 ? 0xedb88320 : 0);
+  return n >>> 0;
+});
+// Node 22.2 and later have a native checksum; older versions use the table.
+const nativeCRC = (zlib as { crc32?: (data: Buffer) => number }).crc32;
+export function crc32(bytes: Buffer) {
+  if (nativeCRC) return nativeCRC(bytes) >>> 0;
   let crc = 0xffffffff;
-  for (const byte of bytes) {
-    crc ^= byte;
-    for (let i = 0; i < 8; i++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
-  }
+  for (let i = 0; i < bytes.length; i++)
+    crc = (crc >>> 8) ^ table[(crc ^ bytes[i]!) & 255]!;
   return (crc ^ 0xffffffff) >>> 0;
 }
 function chunk(kind: string, data: Buffer) {
@@ -47,7 +54,7 @@ export function samplePPM(raw: Buffer, columns = 64, rows = 48) {
     }
   return sample;
 }
-export function ppmToPNG(raw: Buffer) {
+function pngRows(raw: Buffer) {
   const { width, height, pixels } = parsePPM(raw);
   const rows = Buffer.alloc(height * (width * 3 + 1));
   for (let y = 0; y < height; y++)
@@ -62,12 +69,48 @@ export function ppmToPNG(raw: Buffer) {
   info.writeUInt32BE(height, 4);
   info[8] = 8;
   info[9] = 2;
-  return Buffer.concat([
+  return { rows, info };
+}
+const png = (info: Buffer, data: Buffer) =>
+  Buffer.concat([
     Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
     chunk("IHDR", info),
-    chunk("IDAT", deflateSync(rows, { level: 1 })),
+    chunk("IDAT", data),
     chunk("IEND", Buffer.alloc(0)),
   ]);
+export function ppmToPNG(raw: Buffer) {
+  const { rows, info } = pngRows(raw);
+  return png(info, deflateSync(rows, { level: 1 }));
+}
+/** `raw` skips encoding: the caller only wants the pixels. */
+export type ImageOptions = {
+  maxEdge?: number;
+  format?: "png" | "jpeg" | "raw";
+};
+/** Encodes off the main thread, so viewers and input are served meanwhile.
+ * JPEG needs the optional sharp package; without it the reply is a PNG and says so. */
+export async function encodeFrame(
+  raw: Buffer,
+  format: "png" | "jpeg" = "png",
+): Promise<{ data: Buffer; mimeType: "image/png" | "image/jpeg" }> {
+  if (format === "jpeg") {
+    const sharp = await import("sharp").then(
+      (module) => module.default,
+      () => undefined,
+    );
+    if (sharp) {
+      const { width, height, pixels } = parsePPM(raw);
+      const data = await sharp(pixels, { raw: { width, height, channels: 3 } })
+        .jpeg({ quality: 82, chromaSubsampling: "4:4:4" })
+        .toBuffer();
+      return { data, mimeType: "image/jpeg" };
+    }
+  }
+  const { rows, info } = pngRows(raw);
+  return {
+    data: png(info, await deflate(rows, { level: 1 })),
+    mimeType: "image/png",
+  };
 }
 export async function captureWindow(helper: string, windowId: number) {
   const { stdout } = await exec(helper, ["capture", String(windowId)], {

@@ -12,6 +12,7 @@ execFileSync(
     "native/linux/x11.c",
     "-lX11",
     "-lXtst",
+    "-ldl",
     "-o",
     resolve(output,"cu-x11"),
   ],

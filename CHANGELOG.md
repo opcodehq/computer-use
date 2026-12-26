@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- A person taking over during an agent's action no longer leaves the desktop unusable until the broker restarts. Neither does reading a window that has just closed, or sending a key the keyboard does not have.
+- New `batch`: up to 24 known actions in one request, one resulting screen back. Each step waits for the screen to stop changing. It stops when a window appears over the next point or the keyboard moves elsewhere, says what completed, and keeps control so the agent can continue.
+- `observe` takes `image: { maxEdge, format }`. On a busy 3840x2160 screen a 1280-pixel JPEG took 48 ms and 101 KB, against 286 ms and 5.3 MB for the full PNG before. Coordinates are pixels of whatever image was delivered. JPEG needs `sharp`; without it the image is a PNG and labelled so.
+- Full PNG frames take about half as long on a busy 4K screen, and encoding no longer blocks viewers and input.
+- Drags take about 0.65 s instead of 2.5 s.
+- Looking at the screen while a click moves the keyboard to another field no longer fails at random; it looks again.
+- Plain typing in a batch no longer waits for the screen to settle.
+- New walkthroughs: `walkthrough.start`, `.step`, `.check` and `.stop` record a video with named, timed chapters and pass or fail marks. The pointer and its clicks are drawn in, and time the screen stood still is cut. Short chapters hold their last picture so a person can follow. You get an MP4 with the chapters inside it, a JSON chapter list and a player page that opens from disk. Linux only.
 - MCP observations are compact by default: window tabs, up to 60 controls with exact refs, and some text, with anything left out counted. `desktop_observe` gains `query`, `includeText` and `detail: "full"`. CLI sessions are unchanged.
 - Batch Mac accessibility attributes, read siblings concurrently with deterministic assembly, and skip unnecessary probes while preserving secure-field checks and nonempty container values. Read tabs and toolbars before page content can exhaust the scan budget.
 - Reduce MCP startup by bundling command dependencies; keep the main thread available for previews during native scans.
