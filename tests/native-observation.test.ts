@@ -7,7 +7,8 @@ import { join } from 'node:path';
 
 const root = new URL('..', import.meta.url).pathname;
 for (const [name, sources] of [['rules', []], ['traversal', ['Traversal.swift']]] as const)
-test(`native observation ${name}`, { skip: process.platform !== 'darwin', timeout: 120_000 }, () => {
+// Bun ignores the skip option of node:test, so choose the function instead.
+(process.platform === 'darwin' ? test : test.skip)(`native observation ${name}`, { timeout: 120_000 }, () => {
   const directory = mkdtempSync(join(tmpdir(), 'cu-native-'));
   try {
     const binary = join(directory, 'checks');
