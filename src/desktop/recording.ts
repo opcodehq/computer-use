@@ -352,6 +352,7 @@ export class Recorder {
     let previous: Buffer | undefined,
       older: Buffer | undefined,
       previousPointer = "",
+      previousSize = "",
       changedAt = performance.now(),
       missedSince: number | undefined,
       still: { count: number; pointer: string } | undefined;
@@ -384,8 +385,11 @@ export class Recorder {
         older = previous;
         previous = pixels;
       }
-      if (key !== previousPointer) changedAt = performance.now();
+      const size = `${width}x${height}`;
+      if (key !== previousPointer || size !== previousSize)
+        changedAt = performance.now();
       previousPointer = key;
+      previousSize = size;
       if (opts.idleMs && performance.now() - changedAt > opts.idleMs)
         return undefined;
       active.last = () => {
@@ -516,7 +520,16 @@ export class Recorder {
       input.writable &&
       r.durationSeconds < Math.min(seconds, r.maxSeconds)
     ) {
-      await new Promise<void>((done) => input.write(frame, () => done()));
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const written = await Promise.race([
+        new Promise<boolean>((done) => input.write(frame, (e) => done(!e))),
+        active.exit.then(() => false),
+        new Promise<boolean>(
+          (done) => (timer = setTimeout(() => done(false), 3000)),
+        ),
+      ]);
+      clearTimeout(timer);
+      if (!written) return; // A stuck encoder must not hold up the caller.
       r.frames++;
       r.durationSeconds = r.frames / r.fps;
     }

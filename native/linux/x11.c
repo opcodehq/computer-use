@@ -54,7 +54,9 @@ static int watchDamage(void) {
  damageSubtract=(void(*)(Display *,XID,XID,XID))dlsym(library,"XDamageSubtract");
  int event,error,major=1,minor=1;
  if(!query||!version||!create||!damageSubtract||!query(d,&event,&error)||!version(d,&major,&minor))return 0;
- damage=create(d,DefaultRootWindow(d),3 /* XDamageReportNonEmpty */);damageEvent=event;damageAt=nanos();XSync(d,False);
+ damage=create(d,DefaultRootWindow(d),3 /* XDamageReportNonEmpty */);damageEvent=event;damageAt=nanos();
+ /* Start from the clock, so a restarted helper never repeats an earlier count. */
+ damageCount=(unsigned long)(damageAt/1000000);XSync(d,False);
  return damage!=0;
 }
 static void quote(const char *s) { putchar('"');for(;s&&*s;s++){unsigned char c=*s;if(c=='"'||c=='\\')putchar('\\');if(c>=32)putchar(c);}putchar('"'); }

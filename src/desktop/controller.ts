@@ -1389,8 +1389,10 @@ export class DesktopController {
       case "recording.list":
         return this.recorder.list();
       case "recording.delete": {
-        const id = z.string().parse(a.id),
-          deleted = await this.recorder.delete(id);
+        const id = z.string().parse(a.id);
+        if (this.finishing && this.walkthrough?.id === id)
+          throw failure("lease_conflict", "The walkthrough is being finished.");
+        const deleted = await this.recorder.delete(id);
         if (this.walkthrough?.id === id) this.walkthrough = undefined;
         for (const extra of [".walkthrough.json", ".html"])
           await unlink(join(this.directory, id + extra)).catch(() => {});
