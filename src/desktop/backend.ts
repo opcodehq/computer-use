@@ -63,6 +63,8 @@ export interface DesktopBackend {
   }>;
   /** How long the screen has been still, or undefined when that is unknown. */
   quiet?(): Promise<{ count: number; quietMs: number } | undefined>;
+  /** Ids of every window at a desktop point, outermost first, menus included. */
+  under?(x: number, y: number): Promise<number[]>;
   close?(): void;
   prepareAction(action: Action): Promise<Action>;
   input(target: Target, action: Action, signal: AbortSignal): Promise<void>;
@@ -141,6 +143,13 @@ export class X11Backend implements DesktopBackend {
     if (!window)
       throw failure("stale_observation", "Window is no longer mapped.");
     return window;
+  }
+  async under(x: number, y: number): Promise<number[]> {
+    return JSON.parse(
+      (
+        await this.run(["under", String(Math.floor(x)), String(Math.floor(y))])
+      ).toString(),
+    );
   }
   async windows(): Promise<Geometry[]> {
     return JSON.parse((await this.run(["list"])).toString());

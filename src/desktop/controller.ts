@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import {
+  chmod,
   copyFile,
   lstat,
   readFile,
@@ -93,6 +94,7 @@ export class DesktopController {
   private recorderGrant?: string;
   private walkthrough?: Walkthrough;
   private minChapterMs = 0;
+  private finishing = false;
   private clicks: { x: number; y: number; at: number }[] = [];
   /** Where to draw the pointer in a recording. Captures do not include it. */
   private async pointer() {
@@ -128,7 +130,20 @@ export class DesktopController {
         current.startSeconds + this.minChapterMs / 1000,
       );
   }
-  private async finishWalkthrough(directory?: string) {
+  private async finishWalkthrough(directory?: string, allowed = () => true) {
+    if (this.finishing)
+      throw failure("lease_conflict", "The walkthrough is being finished.");
+    this.finishing = true;
+    try {
+      return await this.publishWalkthrough(directory, allowed);
+    } finally {
+      this.finishing = false;
+    }
+  }
+  private async publishWalkthrough(
+    directory: string | undefined,
+    allowed: () => boolean,
+  ) {
     const { walkthrough } = this.requireWalkthrough();
     if (directory !== undefined) {
       const stat = isAbsolute(directory)
@@ -142,7 +157,6 @@ export class DesktopController {
     }
     await this.linger(walkthrough);
     const recording = await this.recorder.stop(walkthrough.id);
-    this.walkthrough = undefined;
     walkthrough.durationSeconds = recording.durationSeconds;
     walkthrough.chapters = closeChapters(
       walkthrough.chapters,
@@ -167,6 +181,7 @@ export class DesktopController {
            "-map", "0:v", "-map_metadata", "1", "-map_chapters", "1", "-c", "copy", "-movflags", "+faststart", "-f", "mp4", base + ".final"],
           { timeout: 60000 },
         );
+        await chmod(base + ".final", 0o600);
         await rename(base + ".final", video);
       } catch {
         walkthrough.error ??=
@@ -187,6 +202,9 @@ export class DesktopController {
       player: base + ".html",
     };
     if (directory !== undefined) {
+      // Finishing takes a while. The grant may have been withdrawn meanwhile.
+      if (!allowed())
+        throw failure("permission_denied", "Recording authority changed.");
       const name = `${slug(walkthrough.title)}-${walkthrough.id.slice(0, 8)}`,
         out = join(directory, name);
       await copyFile(video, out + ".mp4");
@@ -200,6 +218,8 @@ export class DesktopController {
         player: out + ".html",
       };
     }
+    // Kept until here, so a stop that could not write its files can be repeated.
+    this.walkthrough = undefined;
     return { ...walkthrough, files };
   }
   constructor(
@@ -564,8 +584,8 @@ export class DesktopController {
               "Coordinates must be inside the delivered image.",
             );
           return [
-            scaleX === 1 ? x : Math.floor((x + 0.5) * scaleX),
-            scaleY === 1 ? y : Math.floor((y + 0.5) * scaleY),
+            scaleX === 1 ? x : Math.floor((Math.floor(x) + 0.5) * scaleX),
+            scaleY === 1 ? y : Math.floor((Math.floor(y) + 0.5) * scaleY),
           ] as const;
         };
         const placed = (sequence ?? [action]).map((a) => {
@@ -604,9 +624,35 @@ export class DesktopController {
         let sequenceFocusWindow: number | undefined;
         // Refused before anything was sent, so control and state are still sound.
         let refused = false;
-        const layout = batch ? await this.backend.windows() : [];
         const origin = record.value.imageToDesktop;
+        let layout: Geometry[] = [];
+        const beneath = new Map<string, string>();
+        const ends = (step: Action) =>
+          "x" in step
+            ? [
+                [step.x, step.y] as const,
+                ...(step.kind === "drag"
+                  ? [[step.toX, step.toY] as const]
+                  : []),
+              ].map(
+                ([x, y]) => [x + origin.offsetX, y + origin.offsetY] as const,
+              )
+            : [];
+        const under = async (x: number, y: number) =>
+          (await this.backend.under?.(x, y))?.join() ?? "";
         try {
+          if (batch)
+            try {
+              layout = await this.backend.windows();
+              for (const at of actions.slice(1).flatMap(ends))
+                beneath.set(at.join(), await under(...at));
+            } catch {
+              refused = true;
+              throw failure(
+                "stale_observation",
+                "The windows changed while the batch was starting. Observe again.",
+              );
+            }
           if (sequence) {
             const state = await this.backend.state();
             if (state.focus !== record.focus)
@@ -635,12 +681,11 @@ export class DesktopController {
               if ("x" in step) {
                 // The model chose this point from the first picture. It must still land on the same window.
                 const now = await this.backend.windows();
-                for (const [x, y] of [
-                  [step.x, step.y],
-                  ...(step.kind === "drag" ? [[step.toX, step.toY]] : []),
-                ] as [number, number][]) {
-                  const at = [x + origin.offsetX, y + origin.offsetY] as const;
-                  if (windowAt(now, ...at) !== windowAt(layout, ...at))
+                for (const at of ends(step)) {
+                  if (
+                    windowAt(now, ...at) !== windowAt(layout, ...at) ||
+                    (await under(...at)) !== beneath.get(at.join())
+                  )
                     throw stop(
                       "A window opened, closed or moved over the next point.",
                     );
@@ -769,11 +814,8 @@ export class DesktopController {
               if ("x" in step && !last) {
                 const state = await this.backend.state(),
                   owner = state.focusWindow ?? state.focus;
-                const clicked = windowAt(
-                  await this.backend.windows(),
-                  step.x + origin.offsetX,
-                  step.y + origin.offsetY,
-                );
+                // Who was there when the click was sent, not what it opened.
+                const clicked = windowAt(layout, ...ends(step)[0]!);
                 if (clicked?.split(",")[0] === String(owner))
                   sequenceFocusWindow = owner;
               }
@@ -1218,6 +1260,11 @@ export class DesktopController {
             "unsupported",
             "Walkthrough recording currently requires Linux X11.",
           );
+        if (this.finishing)
+          throw failure(
+            "lease_conflict",
+            "The previous walkthrough is still being finished.",
+          );
         if (this.walkthrough) {
           // One that ended on its own (time or size limit) is closed before the next starts.
           if (this.recorder.get(this.walkthrough.id).state === "recording")
@@ -1225,7 +1272,8 @@ export class DesktopController {
               "lease_conflict",
               `A walkthrough is already recording: "${this.walkthrough.title}". If it is yours or was left behind, call walkthrough.stop to finish and keep it, then start again.`,
             );
-          await this.finishWalkthrough();
+          await this.finishWalkthrough().catch(() => {});
+          this.walkthrough = undefined;
         }
         const recording = await this.recorder.start(
           this.generation,
@@ -1247,7 +1295,14 @@ export class DesktopController {
           );
         }
         this.recorderGrant = g.id;
-        const frame = await this.capture(a.target as Target, { format: "raw" });
+        const frame = await this.capture(a.target as Target, {
+          format: "raw",
+        }).catch(async (error) => {
+          // Otherwise a recording nobody can name would block the next one.
+          await this.recorder.stop(recording.id);
+          await this.recorder.delete(recording.id).catch(() => {});
+          throw error;
+        });
         this.walkthrough = {
           id: recording.id,
           title: a.title as string,
@@ -1262,7 +1317,8 @@ export class DesktopController {
           judgedBy: "agent",
         };
         this.minChapterMs = a.minChapterMs as number;
-        await this.saveWalkthrough(this.walkthrough);
+        // Written again at every chapter and at the end.
+        await this.saveWalkthrough(this.walkthrough).catch(() => {});
         return {
           id: recording.id,
           recording: true,
@@ -1320,7 +1376,10 @@ export class DesktopController {
           !g.scopes.includes("recording-read")
         )
           throw failure("permission_denied", "Required scope: recording-read");
-        return this.finishWalkthrough(a.directory as string | undefined);
+        return this.finishWalkthrough(
+          a.directory as string | undefined,
+          () => admin || this.authority.valid(g.id),
+        );
       case "recording.pause":
         return this.recorder.pause(z.string().parse(a.id));
       case "recording.resume":
@@ -1332,6 +1391,7 @@ export class DesktopController {
       case "recording.delete": {
         const id = z.string().parse(a.id),
           deleted = await this.recorder.delete(id);
+        if (this.walkthrough?.id === id) this.walkthrough = undefined;
         for (const extra of [".walkthrough.json", ".html"])
           await unlink(join(this.directory, id + extra)).catch(() => {});
         return deleted;

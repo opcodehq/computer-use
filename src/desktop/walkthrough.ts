@@ -203,7 +203,7 @@ li:hover{background:#0000000a}li.on{background:#fff;box-shadow:0 0 0 1px var(--l
 .mark{display:grid;place-items:center}
 .passed .mark,.ok{color:var(--good)}.failed .mark,.no{color:var(--bad)}li.step.on .mark{color:var(--text)}
 .note{display:none;margin-top:2px;font-size:12px;color:var(--dim)}.on .note,.failed .note{display:block}
-footer{display:flex;align-items:center;gap:14px;height:50px;padding:0 18px;font-size:13px;color:var(--dim)}footer span{display:flex;align-items:center;gap:8px}
+footer{display:flex;align-items:center;gap:14px;min-height:50px;padding:8px 18px;flex-wrap:wrap;font-size:13px;color:var(--dim)}footer span{display:flex;align-items:center;gap:8px}
 :focus-visible{outline:2px solid var(--text);outline-offset:-2px}
 @media(max-width:860px){body{padding:12px;place-items:start stretch}main{width:100%;grid-template-columns:minmax(0,1fr)}.stage{border:0}ol{flex:none}}
 </style></head><body><main>
@@ -218,6 +218,7 @@ const icon=(d,solid)=>'<svg viewBox="0 0 16 16"'+(solid?' class="solid"':"")+'><
 const mark=(c,on)=>c.status==="passed"?icon(tick):c.status==="failed"?icon(cross):on?icon(playing,true):String(c.index).padStart(2,"0");
 const {passed,failed}=data.summary;
 $("summary").innerHTML=(passed?'<span><i class="ok">'+icon(tick)+"</i>"+passed+" passed</span>":"")+(failed?'<span><i class="no">'+icon(cross)+"</i>"+failed+" failed</span>":"");
+if(data.error){const e=document.createElement("span");e.className="no";e.textContent=data.error;$("summary").append(e)}
 const rows=data.chapters.map(c=>{
 const li=document.createElement("li");li.tabIndex=0;li.className=c.status;const sign=document.createElement("span");sign.className="mark";sign.innerHTML=mark(c);if(c.status!=="step"){sign.role="img";sign.ariaLabel=c.status}
 const body=document.createElement("span"),at=document.createElement("time");body.textContent=c.title;at.textContent=clock(c.startSeconds);

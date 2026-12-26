@@ -86,6 +86,13 @@ try {
     assert.ok(changed.count > still.count, "Redrawing must be reported as a change");
     await wait(120);
     assert.ok((await changes()).quietMs >= 100, "A still screen must be reported as quiet");
+    // The helper's idle loop reads reports too. It must not swallow the ones that follow.
+    for (let round = 0; round < 3; round++) {
+      const before = (await changes()).count;
+      await session.request(["type", id, "café " + round, "Control_L+v"]);
+      await wait(250);
+      assert.ok((await changes()).count > before, "Changes must keep being reported, round " + round);
+    }
   }
   const beforeKeys=log.length;
   const printable='AZaz09 !@#[]';
@@ -97,6 +104,14 @@ try {
   }
   assert.equal([...log.slice(beforeKeys).matchAll(/^typed (\d+)$/gm)].map(m=>String.fromCharCode(Number(m[1]))).join(''),printable);
   assert.ok(!log.slice(beforeKeys).includes('text '),'Printable text should not request clipboard contents');
+  // A menu inside the window is not in the list, but it covers what is under it.
+  const at = JSON.parse((await session.request(["list"])).toString()).find((w) => String(w.id) === id);
+  const under = async () => JSON.parse((await session.request(["under", String(at.x + 150), String(at.y + 130)])).toString());
+  const plain = await under();
+  assert.ok(plain.includes(Number(id)), "The window under a point must be found");
+  await session.request(["rightClick", id, "20", "20"]);
+  await wait(150);
+  assert.equal((await under()).length, plain.length + 1, "An open menu must be found over the window");
   await session.request(["keyDown", "root", "Shift_L"]);
   let down = false;
   try {

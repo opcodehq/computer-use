@@ -51,6 +51,33 @@ export type RecordingOptions = {
   /** A number that moves when the screen does. Lets a still screen go uncaptured. */
   changes?: () => Promise<number | undefined>;
 };
+/** The encoder's frame size is fixed at the start, so a resized window is fitted into it. */
+export function letterbox(
+  pixels: Buffer,
+  width: number,
+  height: number,
+  toWidth: number,
+  toHeight: number,
+) {
+  if (width === toWidth && height === toHeight) return pixels;
+  const scale = Math.min(toWidth / width, toHeight / height);
+  const w = Math.max(1, Math.round(width * scale)),
+    h = Math.max(1, Math.round(height * scale));
+  const left = (toWidth - w) >> 1,
+    top = (toHeight - h) >> 1;
+  const out = Buffer.alloc(toWidth * toHeight * 3);
+  for (let y = 0; y < h; y++) {
+    const from = Math.floor((y * height) / h) * width;
+    let at = ((top + y) * toWidth + left) * 3;
+    for (let x = 0; x < w; x++) {
+      const i = (from + Math.floor((x * width) / w)) * 3;
+      out[at++] = pixels[i]!;
+      out[at++] = pixels[i + 1]!;
+      out[at++] = pixels[i + 2]!;
+    }
+  }
+  return out;
+}
 /** The longest a recording that cuts still time may stay open. */
 const wallLimitMs = 2 * 60 * 60 * 1000;
 export class Recorder {
@@ -335,10 +362,8 @@ export class Recorder {
     /** One uncompressed frame, or nothing when the screen has been still too long. */
     const compose = (frame: Frame, pointer: Pointer | undefined) => {
       const { width, height, pixels } = parsePPM(frame.ppm!);
-      if (width !== raw!.width || height !== raw!.height) {
-        info.dropped++; // The window changed size; the encoder cannot follow.
-        return undefined;
-      }
+      const fit = (picture: Buffer) =>
+        letterbox(picture, width, height, raw!.width, raw!.height);
       const at = pointer
         ? {
             x: pointer.x - (frame.geometry.x ?? 0),
@@ -366,11 +391,11 @@ export class Recorder {
       active.last = () => {
         const held = Buffer.from(pixels);
         if (at) drawPointer(held, width, height, { ...at, clicks: [] });
-        return held;
+        return fit(held);
       };
       const drawn = Buffer.from(pixels);
       if (at) drawPointer(drawn, width, height, at);
-      return drawn;
+      return fit(drawn);
     };
     const tick = async (initial?: Frame) => {
       if (this.active !== active || active.stopping) return;

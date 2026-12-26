@@ -86,6 +86,12 @@ const reads = new Set([
   "recording.list",
   "presence.list",
 ]);
+/** Longer than the broker's own limit for each, so the caller gets the receipt. */
+const deadlines: Record<string, number> = {
+  batch: 80000,
+  "walkthrough.start": 90000,
+  "walkthrough.stop": 90000,
+};
 export async function desktopCall(
   credential: Credential,
   method: string,
@@ -94,6 +100,7 @@ export async function desktopCall(
 ): Promise<unknown> {
   const endpoint = serviceURL(credential.endpoint).href.replace(/\/$/, "");
   options.signal?.throwIfAborted();
+  const deadline = AbortSignal.timeout(deadlines[method] ?? 20000);
   let response: Response;
   try {
     response = await (options.fetch ?? fetch)(endpoint + "/rpc", {
@@ -110,8 +117,8 @@ export async function desktopCall(
         args,
       }),
       signal: options.signal
-        ? AbortSignal.any([options.signal, AbortSignal.timeout(20000)])
-        : AbortSignal.timeout(20000),
+        ? AbortSignal.any([options.signal, deadline])
+        : deadline,
     });
   } catch {
     throw failure(

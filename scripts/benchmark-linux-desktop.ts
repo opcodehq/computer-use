@@ -83,7 +83,7 @@ try {
   report.formOneByOne = { ...(await form(async () => { for (const a of actions) await act(a); await call("observe"); })), calls: actions.length * 2 + 1 };
   if (modern) {
     let shown = 0;
-    report.formBatch = { ...(await form(async () => { const o = await call("observe"); await call("batch", { leaseId, observationId: o.observationId, steps: actions.map((action) => ({ action })), image: { maxEdge: 1280 } }); if (events.some((e) => e.event === "shown")) shown++; })), calls: 2, resultVisibleInFinalFrame: `${shown}/${samples}` };
+    report.formBatch = { ...(await form(async () => { const o = await call("observe"); const done = await call("batch", { leaseId, observationId: o.observationId, steps: actions.map((action) => ({ action })), image: { maxEdge: 1280 } }); if (done.observation && events.some((e) => e.event === "shown")) shown++; })), calls: 2, resultShownBeforeReturn: `${shown}/${samples}` };
   }
   console.log(JSON.stringify(report, null, 1));
 } finally {

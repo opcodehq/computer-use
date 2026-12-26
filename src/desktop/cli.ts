@@ -340,6 +340,11 @@ serve owns only the broker; exit never destroys an attached display.`);
       import("@modelcontextprotocol/sdk/server/stdio.js"),
       import("@modelcontextprotocol/sdk/types.js"),
     ]);
+    // Ask the broker: a remote one may not run on the system this client does.
+    const macBroker = await call("health", {}).then(
+      (health) => /mac/i.test(String((health as { backend?: string }).backend)),
+      () => !values["credential-file"] && display === "macos",
+    );
     const methods = [
       "presence.list",
       "health",
@@ -368,7 +373,7 @@ serve owns only the broker; exit never destroys an attached display.`);
       "recording.delete",
     ].filter(
       (method) =>
-        display !== "macos" ||
+        !macBroker ||
         (method !== "batch" && !method.startsWith("walkthrough.")),
     );
     const walkthroughHelp = {
@@ -401,7 +406,10 @@ serve owns only the broker; exit never destroys an attached display.`);
           method in walkthroughHelp
             ? walkthroughHelp[method as keyof typeof walkthroughHelp]
             : method === "observe"
-              ? "See the shared display. Returns pixels, an observationId and the size of the image; every x,y you send later is a pixel in that image. For large screens pass image {maxEdge: 1280, format: 'jpeg'}: it is far smaller and coordinates still land exactly."
+              ? "See the shared display. Returns pixels, an observationId and the size of the image; every x,y you send later is a pixel in that image." +
+                (macBroker
+                  ? ""
+                  : " For large screens pass image {maxEdge: 1280, format: 'jpeg'}: it is far smaller and coordinates still land exactly.")
               : method === "batch"
                 ? "Run up to 24 known actions in one call and get the resulting screen back. Use this whenever the next actions are already decided, for example click a field, type, click the next field, type, click submit; or a single action when you want its result in the same turn. All points refer to the one observation. Each step waits for the screen to stop changing. It stops if a window appears over the next point or the keyboard moves elsewhere, and reports what completed; never replay a batch. Requires the current lease and observation."
                 : reads.has(method)

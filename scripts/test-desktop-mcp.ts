@@ -52,7 +52,7 @@ try {
   const act = (action: unknown) => ({ action });
   const run = async (title: string, actions: unknown[]) => {
     await call("walkthrough_step", { title });
-    const seen = await call("observe", { target: { kind: "display" }, image: { maxEdge: 1920 } });
+    const seen = await call("observe", { target: { kind: "display" } });
     assert.ok(seen.picture, "observe returned no picture");
     const done = await call("batch", { leaseId, observationId: seen.observationId, image: { maxEdge: 1280 }, steps: actions.map(act) });
     assert.equal(done.status, "completed", JSON.stringify(done.stopped));

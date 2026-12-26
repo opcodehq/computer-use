@@ -10,6 +10,7 @@ import {
   type Chapter,
   type Walkthrough,
 } from "../src/desktop/walkthrough.js";
+import { letterbox } from "../src/desktop/recording.js";
 
 const chapter = (
   title: string,
@@ -71,4 +72,12 @@ test("the pointer is clipped at every edge", () => {
     drawPointer(pixels, 40, 30, { x, y, clicks: [{ x, y, ageMs: 0 }] });
     assert.equal(!pixels.equals(blank), visible);
   }
+});
+test("a resized window is fitted into the video's fixed frame", () => {
+  const wide = Buffer.alloc(8 * 2 * 3, 200);
+  const out = letterbox(wide, 8, 2, 4, 4);
+  assert.equal(out.length, 4 * 4 * 3);
+  const rows = [0, 1, 2, 3].map((y) => out[(y * 4 + 1) * 3]);
+  assert.deepEqual(rows, [0, 200, 0, 0]);
+  assert.equal(letterbox(wide, 8, 2, 8, 2), wide);
 });

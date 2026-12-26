@@ -537,6 +537,9 @@ class BatchFixture extends Fixture {
   override async state() {
     return { focus: 1, focusWindow: this.owner, x: 0, y: 0 };
   }
+  override async under(x: number, _y: number) {
+    return [x < 300 ? 7 : 8];
+  }
   override async quiet() {
     return { count: this.changes, quietMs: 1000 };
   }
@@ -653,5 +656,39 @@ test("batches refuse held input and points outside the image without sending any
       code: "invalid_coordinates",
     });
     assert.equal(backend.delivered.length, 0);
+  });
+});
+test("a batch stops when a menu that is not a listed window covers the next point", async () => {
+  await batchCase(async (backend, batch) => {
+    let menu = false;
+    Object.assign(backend, {
+      under: async () => (menu ? [7, 70] : [7]),
+    });
+    backend.onInput = () => (menu = true);
+    const result = await batch([click(10, 20), click(20, 30)]);
+    assert.equal(result.status, "stopped");
+    assert.equal(result.completed, 1);
+    assert.equal(backend.delivered.length, 1);
+  });
+});
+test("a batch whose window read fails sends nothing and leaves control working", async () => {
+  await batchCase(async (backend, batch) => {
+    const windows = backend.windows.bind(backend);
+    backend.windows = async () => {
+      throw new Error("closing");
+    };
+    await assert.rejects(batch([click(10, 20), click(20, 30)]), {
+      code: "stale_observation",
+    });
+    assert.equal(backend.delivered.length, 0);
+    backend.windows = windows;
+    assert.equal((await batch([click(10, 20)])).status, "completed");
+  });
+});
+test("a fractional point at the edge of a smaller image stays inside the target", async () => {
+  await batchCase(async (backend, batch) => {
+    assert.equal((await batch([click(319.75, 239.9)])).status, "completed");
+    const [sent] = backend.delivered as { x: number; y: number }[];
+    assert.deepEqual([sent!.x, sent!.y], [639, 479]);
   });
 });

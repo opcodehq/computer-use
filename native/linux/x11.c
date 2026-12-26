@@ -41,6 +41,8 @@ static int damageEvent=-1;
 static XID damage;
 static void (*damageSubtract)(Display *,XID,XID,XID);
 static unsigned long damageCount;
+/* A report was read, by any loop, and must be cleared before the next can come. */
+static int damagePending;
 static long long damageAt;
 static long long nanos(void);
 static int watchDamage(void) {
@@ -95,7 +97,7 @@ static int background;
 #define DRAG_STEP_US 14000
 static void move(Window w, int x, int y, unsigned int state) {
   Window child; int rx,ry;
-  XTranslateCoordinates(d,w,DefaultRootWindow(d),x,y,&rx,&ry,&child);
+  if(!XTranslateCoordinates(d,w,DefaultRootWindow(d),x,y,&rx,&ry,&child))return;
   if(!background){XTestFakeMotionEvent(d,-1,rx,ry,CurrentTime);return;}
   XEvent event={0}; event.xmotion.type=MotionNotify; event.xmotion.display=d;
   event.xmotion.window=w; event.xmotion.root=DefaultRootWindow(d);
@@ -139,7 +141,7 @@ static void pixels(XImage *im) {
 }
 static void pumpEvents(void) {
  while(XPending(d)) {
-  XEvent event;XNextEvent(d,&event);if(event.type==damageEvent){damageCount++;damageAt=nanos();continue;}if(event.type!=SelectionRequest||!clipboardText)continue;
+  XEvent event;XNextEvent(d,&event);if(event.type==damageEvent){damageCount++;damagePending=1;damageAt=nanos();continue;}if(event.type!=SelectionRequest||!clipboardText)continue;
   XSelectionRequestEvent *r=&event.xselectionrequest;XEvent reply={0};reply.xselection.type=SelectionNotify;reply.xselection.display=d;
   reply.xselection.requestor=r->requestor;reply.xselection.selection=r->selection;reply.xselection.target=r->target;reply.xselection.time=r->time;
   Atom property=r->property==None?r->target:r->property,targets=XInternAtom(d,"TARGETS",False),utf8=XInternAtom(d,"UTF8_STRING",False);
@@ -187,9 +189,15 @@ static int frame(Window w,int sampleOnly,int maxEdge) {int status=-1;for(int i=0
 static int dispatch(int argc,char **argv){first=1;
  if(!strcmp(argv[1],"changes")){
   /* Time since the screen last changed. Reading it re-arms the report. */
-  int supported=watchDamage();if(supported){XSync(d,False);unsigned long before=damageCount;pumpEvents();if(damageCount!=before){damageSubtract(d,damage,None,None);XSync(d,False);}}
+  int supported=watchDamage();if(supported){XSync(d,False);pumpEvents();if(damagePending){damagePending=0;damageSubtract(d,damage,None,None);XSync(d,False);}}
   printf("{\"supported\":%s,\"count\":%lu,\"quietMs\":%.1f}\n",supported?"true":"false",damageCount,supported?(nanos()-damageAt)/1000000.0:0.0);
   return 0;
+ }
+ if(!strcmp(argv[1],"under")&&argc==4){
+  /* Every window at a point, outermost first. Menus and tooltips count, and they are not in the list. */
+  Window w=DefaultRootWindow(d),child=0;int x=atoi(argv[2]),y=atoi(argv[3]),cx,cy;putchar('[');
+  for(int i=0;i<32&&XTranslateCoordinates(d,DefaultRootWindow(d),w,x,y,&cx,&cy,&child)&&child;i++){printf("%s%lu",i?",":"",child);w=child;}
+  puts("]");return 0;
  }
  if(!strcmp(argv[1],"display")){XWindowAttributes a;XGetWindowAttributes(d,DefaultRootWindow(d),&a);printf("{\"id\":%lu,\"width\":%d,\"height\":%d,\"screen\":%d}\n",DefaultRootWindow(d),a.width,a.height,DefaultScreen(d));}
  else if(!strcmp(argv[1],"state")){Window focus,root,child;int revert,x,y,wx,wy;unsigned mask;XGetInputFocus(d,&focus,&revert);XQueryPointer(d,DefaultRootWindow(d),&root,&child,&x,&y,&wx,&wy,&mask);printf("{\"focus\":%lu,\"x\":%d,\"y\":%d,\"appClass\":",focus,x,y);XClassHint hint={0};Window probe=focus;for(int i=0;i<5&&probe>1;i++){if(XGetClassHint(d,probe,&hint))break;Window pr,pa,*ch=NULL;unsigned n;if(!XQueryTree(d,probe,&pr,&pa,&ch,&n))break;if(ch)XFree(ch);probe=pa;}quote(hint.res_class?hint.res_class:"");printf(",\"focusWindow\":%lu}\n",focusOwner(focus));if(hint.res_name)XFree(hint.res_name);if(hint.res_class)XFree(hint.res_class);}
@@ -198,12 +206,13 @@ static int dispatch(int argc,char **argv){first=1;
  if(!strcmp(argv[1],"frame")||!strcmp(argv[1],"sample"))return frame(w,!strcmp(argv[1],"sample"),argc==4?atoi(argv[3]):0);
  else if(!strcmp(argv[1],"capture")){if(a.visual->class!=TrueColor)return 2;if(a.width>8192||a.height>8192||(long)a.width*a.height>24000000)return 2;XImage *im=XGetImage(d,w,0,0,a.width,a.height,AllPlanes,ZPixmap);if(!im)return 2;pixels(im);XDestroyImage(im);}
  else {if(!strcmp(argv[1],"key")&&argc==4&&!strokeKnown(argv[3]))return 5;
- if(!background && w!=DefaultRootWindow(d)){if(prop(DefaultRootWindow(d),"_NET_SUPPORTING_WM_CHECK")){XEvent event={0};event.xclient.type=ClientMessage;event.xclient.window=w;event.xclient.message_type=XInternAtom(d,"_NET_ACTIVE_WINDOW",False);event.xclient.format=32;event.xclient.data.l[0]=2;event.xclient.data.l[1]=CurrentTime;XSendEvent(d,DefaultRootWindow(d),False,SubstructureRedirectMask|SubstructureNotifyMask,&event);XFlush(d);}XRaiseWindow(d,w);XSetInputFocus(d,w,RevertToParent,CurrentTime);XSync(d,False);}
+ if(!background && w!=DefaultRootWindow(d)){if(prop(DefaultRootWindow(d),"_NET_SUPPORTING_WM_CHECK")){XEvent event={0};event.xclient.type=ClientMessage;event.xclient.window=w;event.xclient.message_type=XInternAtom(d,"_NET_ACTIVE_WINDOW",False);event.xclient.format=32;event.xclient.data.l[0]=2;event.xclient.data.l[1]=CurrentTime;XSendEvent(d,DefaultRootWindow(d),False,SubstructureRedirectMask|SubstructureNotifyMask,&event);XFlush(d);}XRaiseWindow(d,w);XSetInputFocus(d,w,RevertToParent,CurrentTime);XSync(d,False);/* Gone: input now would reach whichever window has the keyboard. */if(xfailed)return 4;}
  if((!strcmp(argv[1],"click")||!strcmp(argv[1],"doubleClick")||!strcmp(argv[1],"rightClick")||!strcmp(argv[1],"hover")||!strcmp(argv[1],"drag"))&&argc>=5){
    int x=atoi(argv[3]),y=atoi(argv[4]),tx=x,ty=y;
    if(!strcmp(argv[1],"drag")){if(argc!=7)return 2;tx=atoi(argv[5]);ty=atoi(argv[6]);}
    if(x<0||y<0||x>=a.width||y>=a.height||tx<0||ty<0||tx>=a.width||ty>=a.height)return 2;
-   move(w,x,y,0);XSync(d,False);
+   {Window child;int rx,ry;if(!XTranslateCoordinates(d,w,DefaultRootWindow(d),x,y,&rx,&ry,&child)||xfailed)return 4;}
+   move(w,x,y,0);XSync(d,False);if(xfailed)return 4;
    if(!strcmp(argv[1],"drag"))usleep(50000);
    if(strcmp(argv[1],"hover")){
      int number=!strcmp(argv[1],"rightClick")?3:1;
