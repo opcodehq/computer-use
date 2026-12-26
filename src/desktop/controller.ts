@@ -2,10 +2,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import {
   chmod,
-  copyFile,
   lstat,
   readFile,
   rename,
+  stat,
   unlink,
   writeFile,
 } from "node:fs/promises";
@@ -27,8 +27,9 @@ import {
   scopes,
   Target,
 } from "./protocol.js";
-import { Recorder } from "./recording.js";
+import { copyWhile, Recorder } from "./recording.js";
 import {
+  type Chapter,
   chapterMetadata,
   close as closeChapters,
   playerPage,
@@ -93,6 +94,7 @@ export class DesktopController {
   private timer: ReturnType<typeof setInterval>;
   private recorderGrant?: string;
   private walkthrough?: Walkthrough;
+  private walkthroughGrant?: string;
   private minChapterMs = 0;
   private finishing = false;
   private clicks: { x: number; y: number; at: number }[] = [];
@@ -114,10 +116,34 @@ export class DesktopController {
       { mode: 0o600 },
     );
   }
-  private requireWalkthrough() {
+  /** Chapters say what someone was doing: for whoever started it, or may read recordings. */
+  private mayReadWalkthrough(g: Grant, admin: boolean) {
+    return (
+      admin ||
+      g.scopes.includes("recording-read") ||
+      this.walkthroughGrant === g.id
+    );
+  }
+  /** One left open when the service stopped can still be finished by its id. */
+  private async reopenWalkthrough() {
+    for (const { id } of this.recorder.list()) {
+      const saved = await readFile(
+        join(this.directory, id + ".walkthrough.json"),
+        "utf8",
+      )
+        .then((data) => JSON.parse(data) as Walkthrough)
+        .catch(() => undefined);
+      if (saved?.id === id && saved.state === "recording")
+        this.walkthrough = saved;
+    }
+  }
+  private requireWalkthrough(id: string) {
     const walkthrough = this.walkthrough;
-    if (!walkthrough)
-      throw failure("not_found", "No walkthrough is recording. Start one.");
+    if (walkthrough?.id !== id)
+      throw failure(
+        "not_found",
+        "That walkthrough is not open. Use the id walkthrough.start returned, or start one.",
+      );
     const recording = this.recorder.get(walkthrough.id);
     return { walkthrough, recording };
   }
@@ -130,45 +156,58 @@ export class DesktopController {
         current.startSeconds + this.minChapterMs / 1000,
       );
   }
-  private async finishWalkthrough(directory?: string, allowed = () => true) {
+  private async finishWalkthrough(
+    id: string,
+    directory?: string,
+    allowed = () => true,
+  ) {
+    const { walkthrough } = this.requireWalkthrough(id);
     if (this.finishing)
       throw failure("lease_conflict", "The walkthrough is being finished.");
     this.finishing = true;
     try {
-      return await this.publishWalkthrough(directory, allowed);
+      return await this.publishWalkthrough(walkthrough, directory, allowed);
     } finally {
       this.finishing = false;
     }
   }
   private async publishWalkthrough(
+    walkthrough: Walkthrough,
     directory: string | undefined,
     allowed: () => boolean,
   ) {
-    const { walkthrough } = this.requireWalkthrough();
     if (directory !== undefined) {
-      const stat = isAbsolute(directory)
+      const place = isAbsolute(directory)
         ? await lstat(directory).catch(() => undefined)
         : undefined;
-      if (!stat?.isDirectory() || stat.uid !== process.getuid?.())
+      if (!place?.isDirectory() || place.uid !== process.getuid?.())
         throw failure(
           "invalid_request",
           "directory must be an existing absolute directory owned by this user.",
         );
     }
+    await this.recorder.finalFrame(walkthrough.id);
     await this.linger(walkthrough);
     const recording = await this.recorder.stop(walkthrough.id);
-    walkthrough.durationSeconds = recording.durationSeconds;
+    const base = join(this.directory, walkthrough.id),
+      video = base + ".mp4",
+      filmed = ((await stat(video).catch(() => undefined))?.size ?? 0) > 0;
+    // The length was never written down if the service was killed; the chapters were.
+    walkthrough.durationSeconds = Math.max(
+      recording.durationSeconds,
+      walkthrough.chapters.at(-1)?.startSeconds ?? 0,
+    );
     walkthrough.chapters = closeChapters(
       walkthrough.chapters,
-      recording.durationSeconds,
+      walkthrough.durationSeconds,
     );
     walkthrough.summary = summarize(walkthrough.chapters);
-    walkthrough.state = recording.frames > 0 ? "completed" : "failed";
-    if (recording.state !== "completed")
-      walkthrough.error = recording.error ?? "The recording ended early.";
-    const base = join(this.directory, walkthrough.id),
-      video = base + ".mp4";
-    if (recording.frames > 0)
+    // A video that broke off is kept and can be watched, but it is not a completed one.
+    const whole = recording.state === "completed" && filmed;
+    walkthrough.state = whole ? "completed" : "failed";
+    walkthrough.error =
+      recording.error ?? (whole ? undefined : "The recording ended early.");
+    if (filmed)
       try {
         // Chapters go into the file itself, and it becomes seekable from the start.
         await writeFile(base + ".chapters", chapterMetadata(walkthrough), {
@@ -202,24 +241,39 @@ export class DesktopController {
       player: base + ".html",
     };
     if (directory !== undefined) {
-      // Finishing takes a while. The grant may have been withdrawn meanwhile.
-      if (!allowed())
-        throw failure("permission_denied", "Recording authority changed.");
       const name = `${slug(walkthrough.title)}-${walkthrough.id.slice(0, 8)}`,
         out = join(directory, name);
-      await copyFile(video, out + ".mp4");
-      await copyFile(files.chapters, out + ".json");
-      await writeFile(out + ".html", playerPage(walkthrough, name + ".mp4"), {
-        mode: 0o600,
-      });
-      files = {
+      const copies = {
         video: out + ".mp4",
         chapters: out + ".json",
         player: out + ".html",
       };
+      const check = () => {
+        if (!allowed())
+          throw failure("permission_denied", "Recording authority changed.");
+      };
+      // The grant may be withdrawn at any point here. Then nothing is left behind.
+      try {
+        check();
+        await copyWhile(allowed, video, copies.video);
+        await copyWhile(allowed, files.chapters, copies.chapters);
+        check();
+        await writeFile(
+          copies.player,
+          playerPage(walkthrough, name + ".mp4"),
+          { mode: 0o600 },
+        );
+        check();
+      } catch (error) {
+        for (const copy of Object.values(copies))
+          await unlink(copy).catch(() => {});
+        throw error;
+      }
+      files = copies;
     }
     // Kept until here, so a stop that could not write its files can be repeated.
     this.walkthrough = undefined;
+    this.walkthroughGrant = undefined;
     return { ...walkthrough, files };
   }
   constructor(
@@ -259,6 +313,7 @@ export class DesktopController {
   }
   async init() {
     await this.recorder.init();
+    await this.reopenWalkthrough();
     try {
       const held = JSON.parse(
         await readFile(join(this.directory, "held-input.json"), "utf8"),
@@ -1152,15 +1207,20 @@ export class DesktopController {
               " Never replay the batch." +
               (held ? "" : " Control ended; acquire it again before acting."),
         };
+        // The caller may have lost access while the steps ran, or during the capture.
+        const allowed = () => admin || this.authority.valid(g.id);
+        const withdrawn = {
+          ...result,
+          observationError: "Access was withdrawn; no picture is returned.",
+        };
+        if (!allowed()) return withdrawn;
         try {
-          return {
-            ...result,
-            observation: await this.observe(
-              g,
-              target ?? { kind: "display" },
-              a.image as ImageRequest | undefined,
-            ),
-          };
+          const observation = await this.observe(
+            g,
+            target ?? { kind: "display" },
+            a.image as ImageRequest | undefined,
+          );
+          return allowed() ? { ...result, observation } : withdrawn;
         } catch {
           return {
             ...result,
@@ -1267,12 +1327,13 @@ export class DesktopController {
           );
         if (this.walkthrough) {
           // One that ended on its own (time or size limit) is closed before the next starts.
-          if (this.recorder.get(this.walkthrough.id).state === "recording")
+          const { id, title } = this.walkthrough;
+          if (this.recorder.get(id).state === "recording")
             throw failure(
               "lease_conflict",
-              `A walkthrough is already recording: "${this.walkthrough.title}". If it is yours or was left behind, call walkthrough.stop to finish and keep it, then start again.`,
+              `A walkthrough is already recording${this.mayReadWalkthrough(g, admin) ? `: "${title}"` : ""}. If it is yours or was left behind, call walkthrough.stop with id ${id} to finish and keep it, then start again.`,
             );
-          await this.finishWalkthrough().catch(() => {});
+          await this.finishWalkthrough(id).catch(() => {});
           this.walkthrough = undefined;
         }
         const recording = await this.recorder.start(
@@ -1316,23 +1377,29 @@ export class DesktopController {
           summary: { steps: 0, passed: 0, failed: 0 },
           judgedBy: "agent",
         };
+        this.walkthroughGrant = g.id;
         this.minChapterMs = a.minChapterMs as number;
         // Written again at every chapter and at the end.
         await this.saveWalkthrough(this.walkthrough).catch(() => {});
         return {
           id: recording.id,
           recording: true,
-          next: "Call walkthrough.step with a short title before each thing you do, walkthrough.check after looking at the result, and walkthrough.stop at the end.",
+          next: "Call walkthrough.step with a short title before each thing you do, walkthrough.check after looking at the result, and walkthrough.stop at the end. Pass this id to each.",
         };
       }
       case "walkthrough.step":
       case "walkthrough.check": {
-        const { walkthrough, recording } = this.requireWalkthrough();
-        if (recording.state !== "recording")
-          throw failure(
-            "invalid_request",
-            "The recording has ended. Call walkthrough.stop to get the video.",
-          );
+        const { walkthrough, recording } = this.requireWalkthrough(
+          a.id as string,
+        );
+        const stillOpen = () => {
+          if (this.finishing || recording.state !== "recording")
+            throw failure(
+              "invalid_request",
+              "The recording has ended. Call walkthrough.stop to get the video.",
+            );
+        };
+        stillOpen();
         const chapters = walkthrough.chapters;
         const open = async (title: string) => {
           if (chapters.length >= 200)
@@ -1341,6 +1408,7 @@ export class DesktopController {
               "A walkthrough holds 200 chapters.",
             );
           await this.linger(walkthrough);
+          stillOpen();
           chapters.push({
             index: chapters.length + 1,
             title,
@@ -1348,27 +1416,41 @@ export class DesktopController {
             endSeconds: recording.durationSeconds,
             status: "step",
           });
+          return chapters[chapters.length - 1]!;
         };
-        if (r.method === "walkthrough.step") await open(a.title as string);
+        let current: Chapter;
+        if (r.method === "walkthrough.step")
+          current = await open(a.title as string);
         else {
+          if (a.chapter !== undefined && a.title !== undefined)
+            throw failure(
+              "invalid_request",
+              "Pass chapter to judge one, or title to add one, not both.",
+            );
           // A titled check is its own chapter; an untitled one is the verdict on the current step.
-          if (a.title || !chapters.length)
-            await open((a.title as string | undefined) ?? "Check");
-          const current = chapters[chapters.length - 1]!;
+          const judged =
+            a.chapter !== undefined
+              ? chapters[(a.chapter as number) - 1]
+              : a.title || !chapters.length
+                ? await open((a.title as string | undefined) ?? "Check")
+                : chapters[chapters.length - 1];
+          if (!judged) throw failure("not_found", "No such chapter yet.");
+          current = judged;
           current.status = a.passed ? "passed" : "failed";
           if (a.note) current.note = a.note as string;
         }
         walkthrough.summary = summarize(chapters);
         await this.saveWalkthrough(walkthrough);
-        const current = chapters[chapters.length - 1]!;
         return {
           chapter: current.index,
-          title: current.title,
+          ...(this.mayReadWalkthrough(g, admin)
+            ? { title: current.title }
+            : {}),
           status: current.status,
           atSeconds: current.startSeconds,
         };
       }
-      case "walkthrough.stop":
+      case "walkthrough.stop": {
         // A copy in a directory of the caller's choosing is a way to read the video.
         if (
           a.directory !== undefined &&
@@ -1376,10 +1458,21 @@ export class DesktopController {
           !g.scopes.includes("recording-read")
         )
           throw failure("permission_denied", "Required scope: recording-read");
-        return this.finishWalkthrough(
+        const readable = this.mayReadWalkthrough(g, admin);
+        const done = await this.finishWalkthrough(
+          a.id as string,
           a.directory as string | undefined,
           () => admin || this.authority.valid(g.id),
         );
+        if (readable) return done;
+        const { id, state, durationSeconds } = done;
+        return {
+          id,
+          state,
+          durationSeconds,
+          next: "Finished and kept. Its chapters and files need recording-read.",
+        };
+      }
       case "recording.pause":
         return this.recorder.pause(z.string().parse(a.id));
       case "recording.resume":

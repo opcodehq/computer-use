@@ -247,13 +247,21 @@ export const methodArguments = {
     /** Short chapters hold their last picture this long, so a person can follow. */
     minChapterMs: z.number().int().min(0).max(10000).default(1500),
   }),
-  "walkthrough.step": z.object({ title: z.string().trim().min(1).max(160) }),
+  "walkthrough.step": z.object({
+    /** From walkthrough.start, so a late call cannot land in someone else's video. */
+    id: z.string().uuid(),
+    title: z.string().trim().min(1).max(160),
+  }),
   "walkthrough.check": z.object({
+    id: z.string().uuid(),
+    /** The chapter being judged, as returned by walkthrough.step. Default: the newest. */
+    chapter: z.number().int().min(1).max(200).optional(),
     passed: z.boolean(),
     title: z.string().trim().min(1).max(160).optional(),
     note: z.string().trim().max(400).optional(),
   }),
   "walkthrough.stop": z.object({
+    id: z.string().uuid(),
     /** An existing private directory to copy the video, chapters and player into. */
     directory: z.string().min(1).max(1024).optional(),
   }),

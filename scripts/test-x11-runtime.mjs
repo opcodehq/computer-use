@@ -93,6 +93,11 @@ try {
       await wait(250);
       assert.ok((await changes()).count > before, "Changes must keep being reported, round " + round);
     }
+    // A recorder skips captures while the count stands still. A replaced helper saw
+    // nothing of the gap, so its first count must never equal the last one.
+    const last = (await changes()).count;
+    session.interrupt(new Error("replaced"));
+    assert.ok((await changes()).count > last, "A new helper must not repeat the count of the old one");
   }
   const beforeKeys=log.length;
   const printable='AZaz09 !@#[]';

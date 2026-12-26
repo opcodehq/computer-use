@@ -378,7 +378,7 @@ serve owns only the broker; exit never destroys an attached display.`);
     );
     const walkthroughHelp = {
       "walkthrough.start":
-        "Start recording a walkthrough video of the shared display or one window: a demo or test run a person can review instead of repeating it by hand. Give it a title that says what is being shown. First make the app or page fill the screen, so the video shows it and nothing else. Time you spend thinking is cut from the video. Then use walkthrough_step, walkthrough_check and walkthrough_stop.",
+        "Start recording a walkthrough video of the shared display or one window: a demo or test run a person can review instead of repeating it by hand. Give it a title that says what is being shown. First make the app or page fill the screen, so the video shows it and nothing else. Time you spend thinking is cut from the video. Then pass the id it returns to walkthrough_step, walkthrough_check and walkthrough_stop.",
       "walkthrough.step":
         "Begin a chapter in the walkthrough, timestamped at this moment. Call it just before each thing you do, with a short title in plain words, such as 'Open the weekly report'.",
       "walkthrough.check":

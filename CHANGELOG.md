@@ -9,7 +9,7 @@
 - Drags take about 0.65 s instead of 2.5 s.
 - Looking at the screen while a click moves the keyboard to another field no longer fails at random; it looks again.
 - Plain typing in a batch no longer waits for the screen to settle.
-- New walkthroughs: `walkthrough.start`, `.step`, `.check` and `.stop` record a video with named, timed chapters and pass or fail marks. The pointer and its clicks are drawn in, and time the screen stood still is cut. Short chapters hold their last picture so a person can follow. You get an MP4 with the chapters inside it, a JSON chapter list and a player page that opens from disk. Linux only.
+- New walkthroughs: `walkthrough.start`, `.step`, `.check` and `.stop` record a video with named, timed chapters and pass or fail marks. The pointer and its clicks are drawn in, and time the screen stood still is cut. Short chapters hold their last picture so a person can follow. You get an MP4 with the chapters inside it, a JSON chapter list and a player page that opens from disk. Every call after the start names its walkthrough by `id`. Linux only.
 - MCP observations are compact by default: window tabs, up to 60 controls with exact refs, and some text, with anything left out counted. `desktop_observe` gains `query`, `includeText` and `detail: "full"`. CLI sessions are unchanged.
 - Batch Mac accessibility attributes, read siblings concurrently with deterministic assembly, and skip unnecessary probes while preserving secure-field checks and nonempty container values. Read tabs and toolbars before page content can exhaust the scan budget.
 - Reduce MCP startup by bundling command dependencies; keep the main thread available for previews during native scans.

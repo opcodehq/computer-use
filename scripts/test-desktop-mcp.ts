@@ -27,7 +27,7 @@ const web = createServer((request, response) => {
 await new Promise<void>((done) => web.listen(0, "127.0.0.1", done));
 const url = `http://127.0.0.1:${(web.address() as { port: number }).port}/`;
 const until = async (test: () => unknown, ms: number) => { const end = performance.now() + ms; while (!test()) { if (performance.now() > end) return false; await wait(20); } return true; };
-let browser: ChildProcess | undefined, client: Client | undefined, held: string | undefined;
+let browser: ChildProcess | undefined, client: Client | undefined, held: string | undefined, walkthrough: string | undefined;
 try {
   const authority = process.env.XAUTHORITY ?? join(homedir(), ".Xauthority");
   execFileSync("node", [cli, "desktop-api", "attach", "--display", display, "--generation", "test-1", "--authority", authority, "--helper", resolve(process.env.CU_BENCH_HELPER ?? "native/linux/build/cu-x11")], { stdio: ["ignore", "ignore", "inherit"], timeout: 30000 });
@@ -51,22 +51,22 @@ try {
   held = leaseId;
   const act = (action: unknown) => ({ action });
   const run = async (title: string, actions: unknown[]) => {
-    await call("walkthrough_step", { title });
+    await call("walkthrough_step", { id: walkthrough, title });
     const seen = await call("observe", { target: { kind: "display" } });
     assert.ok(seen.picture, "observe returned no picture");
     const done = await call("batch", { leaseId, observationId: seen.observationId, image: { maxEdge: 1280 }, steps: actions.map(act) });
     assert.equal(done.status, "completed", JSON.stringify(done.stopped));
     assert.ok(done.picture, "batch returned no picture");
   };
-  await call("walkthrough_start", { title: "Sign-up page: fill in the form and create an account" });
-  await call("walkthrough_step", { title: "Open the sign-up page" });
+  walkthrough = (await call("walkthrough_start", { title: "Sign-up page: fill in the form and create an account" })).id;
+  await call("walkthrough_step", { id: walkthrough, title: "Open the sign-up page" });
   await run("Enter a first and last name", [{ kind: "click", ...at("first") }, { kind: "text", text: "Ada" }, { kind: "click", ...at("last") }, { kind: "text", text: "Lovelace" }]);
   await run("Enter an email address", [{ kind: "click", ...at("email") }, { kind: "text", text: "ada@example.test" }]);
   await run("Create the account", [{ kind: "click", ...at("go") }]);
   await until(() => said.has("submit"), 3000);
   const passed = JSON.stringify(said.get("submit")) === JSON.stringify(["Ada", "Lovelace", "ada@example.test"]);
-  await call("walkthrough_check", { passed, title: "Check the page greets Ada by name" });
-  const done = await call("walkthrough_stop", { directory: out });
+  await call("walkthrough_check", { id: walkthrough, passed, title: "Check the page greets Ada by name" });
+  const done = await call("walkthrough_stop", { id: walkthrough, directory: out });
   assert.ok(passed, "The page received " + JSON.stringify(said.get("submit")));
   assert.equal(done.state, "completed", done.error);
   assert.deepEqual(done.chapters.map((c: any) => c.status), ["step", "step", "step", "step", "passed"]);
@@ -74,7 +74,7 @@ try {
   for (const c of done.chapters) assert.ok(c.endSeconds - c.startSeconds >= 1.4, "Too short to watch");
   console.log(JSON.stringify({ status: "passed", videoSeconds: done.durationSeconds, chapters: done.chapters.map((c: any) => `${c.startSeconds.toFixed(1)}s ${c.status} ${c.title}`), callMs: timings, files: done.files }, null, 1));
 } finally {
-  if (held) await client?.callTool({ name: "computer_walkthrough_stop", arguments: {} }).catch(() => {});
+  if (walkthrough) await client?.callTool({ name: "computer_walkthrough_stop", arguments: { id: walkthrough } }).catch(() => {});
   if (held) await client?.callTool({ name: "computer_release", arguments: { leaseId: held } }).catch(() => {});
   await client?.close().catch(() => {});
   browser?.kill("SIGTERM");

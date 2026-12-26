@@ -237,9 +237,9 @@ repeating the work by hand. Linux only.
 | Method | Arguments |
 | --- | --- |
 | `walkthrough.start` | `title`, `target`, `fps` 2–30 (default 12), `idleMs` 0–60000 (default 800; 0 keeps still time), `minChapterMs` 0–10000 (default 1500), `maxSeconds` (default 600), `maxBytes` (default 200 MB). |
-| `walkthrough.step` | `title`. Starts a chapter at this moment. |
-| `walkthrough.check` | `passed`, optional `note` and `title`. Marks the current chapter, or adds one when titled. |
-| `walkthrough.stop` | Optional `directory`: an existing absolute directory owned by this user, for copies of the files. Needs `recording-read` as well. |
+| `walkthrough.step` | `id`, `title`. Starts a chapter at this moment and returns its number. |
+| `walkthrough.check` | `id`, `passed`, optional `note`, and either `chapter` or `title`. Marks that chapter, or adds one when titled. With neither, marks the newest. |
+| `walkthrough.stop` | `id`, optional `directory`: an existing absolute directory owned by this user, for copies of the files. Needs `recording-read` as well. |
 
 Chapter times are positions in the video. Once the screen has been still for
 `idleMs`, frames stop being added until something changes; a blinking text
@@ -247,6 +247,18 @@ caret does not count as a change. A chapter shorter than `minChapterMs` holds it
 last picture so a person can follow; the caller does not wait for that time. `maxSeconds` therefore limits the video, and
 the recording itself may stay open for two hours. A pass or a fail is the
 agent's own judgement, and the files say so.
+
+`id` is the one `walkthrough.start` returned. A call naming a walkthrough that is
+no longer open is refused, so a late one cannot mark or end another agent's video.
+The error for a second `walkthrough.start` gives the open one's `id`. Titles,
+notes and file paths go only to the grant that started the walkthrough or one with
+`recording-read`; others can still end it. If the grant is withdrawn while copies
+are being made in `directory`, copying stops and the copies are removed.
+
+A recording that broke off has `state: "failed"` and an `error`, with whatever was
+filmed kept. If chapters could not be embedded the state stays `completed` and
+`error` says so. A walkthrough left open when the service stopped can be finished
+by its `id` afterwards.
 
 Stop returns an MP4 with the chapters embedded, a JSON chapter list and an HTML
 player that needs the MP4 beside it. `recording.delete` removes all three from

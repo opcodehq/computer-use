@@ -14,6 +14,8 @@ import {
   lstat,
   open,
 } from "node:fs/promises";
+import { createReadStream, createWriteStream } from "node:fs";
+import { pipeline } from "node:stream/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { failure, type Target } from "./protocol.js";
@@ -51,6 +53,24 @@ export type RecordingOptions = {
   /** A number that moves when the screen does. Lets a still screen go uncaptured. */
   changes?: () => Promise<number | undefined>;
 };
+/** Copies a private file, giving up as soon as the reader may no longer have it. */
+export async function copyWhile(
+  allowed: () => boolean,
+  from: string,
+  to: string,
+) {
+  await pipeline(
+    createReadStream(from),
+    async function* (chunks: AsyncIterable<Buffer>) {
+      for await (const chunk of chunks) {
+        if (!allowed())
+          throw failure("permission_denied", "Recording authority changed.");
+        yield chunk;
+      }
+    },
+    createWriteStream(to, { mode: 0o600 }),
+  );
+}
 /** The encoder's frame size is fixed at the start, so a resized window is fitted into it. */
 export function letterbox(
   pixels: Buffer,
@@ -88,6 +108,8 @@ export class Recorder {
     started: number;
     /** The newest frame, drawn without click rings, to hold a picture longer. */
     last?: () => Buffer;
+    /** Looks once more, now, and stops looking. */
+    finalFrame?: () => Promise<void>;
     busy: boolean;
     exit: Promise<void>;
     stopping: boolean;
@@ -320,6 +342,7 @@ export class Recorder {
       stopping: false,
       timer: undefined as ReturnType<typeof setTimeout> | undefined,
       last: undefined as (() => Buffer) | undefined,
+      finalFrame: undefined as (() => Promise<void>) | undefined,
     };
     this.active = active;
     this.items.set(info.id, info);
@@ -401,7 +424,16 @@ export class Recorder {
       if (at) drawPointer(drawn, width, height, at);
       return fit(drawn);
     };
-    const tick = async (initial?: Frame) => {
+    let looking: Promise<void> = Promise.resolve(),
+      ending = false;
+    const tick = (initial?: Frame) => (looking = look(initial));
+    active.finalFrame = async () => {
+      ending = true;
+      clearTimeout(active.timer);
+      await looking;
+      await tick();
+    };
+    const look = async (initial?: Frame) => {
       if (this.active !== active || active.stopping) return;
       // With still time cut, the limit is on the video: an agent may think for longer than it films.
       if (
@@ -451,7 +483,10 @@ export class Recorder {
                 : undefined;
             if (!data) {
               /* Still screen: nothing to add. */
-            } else if (process.stdin.writableLength > data.length * 2)
+            } else if (
+              !ending &&
+              process.stdin.writableLength > data.length * 2
+            )
               info.dropped++;
             else {
               process.stdin.write(data);
@@ -480,7 +515,7 @@ export class Recorder {
         info.dropped++;
         nextTick = performance.now();
       }
-      if (!active.stopping)
+      if (!active.stopping && !ending)
         active.timer = setTimeout(
           () => void tick(),
           Math.max(0, nextTick - performance.now()),
@@ -505,6 +540,11 @@ export class Recorder {
     if (r.state === "paused") r.state = "recording";
     await this.save(r);
     return { ...r };
+  }
+  /** Films the screen as it is now, then no more, so that a change made just before
+   * the end is in the video. Call `stop` next. */
+  async finalFrame(id: string) {
+    if (this.active?.info.id === id) await this.active.finalFrame?.();
   }
   /** Repeats the newest frame until the video reaches `seconds`. This takes encoding
    * time only, so whoever is recording does not wait for it to play. */

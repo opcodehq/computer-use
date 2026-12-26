@@ -563,6 +563,7 @@ async function batchCase(
       extra?: Record<string, unknown>,
     ) => Promise<Record<string, any>>,
     again: () => Promise<unknown>,
+    revoke: () => void,
   ) => Promise<void>,
 ) {
   const directory = await mkdtemp(join(tmpdir(), "cu-batch-")),
@@ -590,6 +591,7 @@ async function batchCase(
         return (await c.call(last, grant)) as Record<string, any>;
       },
       () => c.call(last!, grant),
+      () => c.authority.revoke(grant.id),
     );
   } finally {
     await c.close();
@@ -690,5 +692,35 @@ test("a fractional point at the edge of a smaller image stays inside the target"
     assert.equal((await batch([click(319.75, 239.9)])).status, "completed");
     const [sent] = backend.delivered as { x: number; y: number }[];
     assert.deepEqual([sent!.x, sent!.y], [639, 479]);
+  });
+});
+test("a batch returns no picture once its access is withdrawn", async () => {
+  // While a step is running.
+  await batchCase(async (backend, batch, _again, revoke) => {
+    let captures = 0;
+    backend.onInput = () => {
+      revoke();
+      const capture = backend.capture.bind(backend);
+      backend.capture = (...args) => (captures++, capture(...args));
+    };
+    const result = await batch([click(10, 20), click(20, 30)]);
+    assert.equal(result.observation, undefined);
+    assert.match(result.observationError, /withdrawn/);
+    assert.equal(captures, 0);
+  });
+  // While the picture itself is being taken.
+  await batchCase(async (backend, batch, _again, revoke) => {
+    backend.onInput = () => {
+      const capture = backend.capture.bind(backend);
+      backend.capture = async (...args) => {
+        const frame = await capture(...args);
+        revoke();
+        return frame;
+      };
+    };
+    const result = await batch([click(10, 20)]);
+    assert.equal(result.completed, 1);
+    assert.equal(result.observation, undefined);
+    assert.match(result.observationError, /withdrawn/);
   });
 });
