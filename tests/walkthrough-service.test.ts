@@ -292,11 +292,14 @@ test("an export that failed can be repeated after a restart, but not once it wor
       title: "Retry",
       minChapterMs: 0,
     });
-    await chmod(out, 0o500);
+    // A folder with the video's name: the copy cannot be put in place, even by root.
+    const inTheWay = join(out, `retry-${id.slice(0, 8)}.mp4`);
+    await mkdir(inTheWay);
     await assert.rejects(
       caller().call("walkthrough.stop", { id, directory: out }),
     );
-    await chmod(out, 0o700);
+    assert.deepEqual(await readdir(out), [inTheWay.split("/").pop()]);
+    await rm(inTheWay, { recursive: true });
     await restart();
     const done = await caller().call("walkthrough.stop", {
       id,
