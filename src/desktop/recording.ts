@@ -50,8 +50,8 @@ export type RecordingOptions = {
   idleMs?: number;
   /** Where the pointer is, in desktop coordinates, to draw it into each frame. */
   pointer?: () => Promise<Pointer | undefined>;
-  /** A number that moves when the screen does. Lets a still screen go uncaptured. */
-  changes?: () => Promise<number | undefined>;
+  /** A value that changes when the screen does. Lets a still screen go uncaptured. */
+  changes?: () => Promise<string | undefined>;
 };
 /** Copies a private file, giving up as soon as the reader may no longer have it. */
 export async function copyWhile(
@@ -213,8 +213,7 @@ export class Recorder {
     const width = Math.ceil(first.geometry.width / 2) * 2,
       height = Math.ceil(first.geometry.height / 2) * 2;
     // Uncompressed frames skip a PNG encode and decode per frame, and can be compared and drawn on.
-    const raw =
-      first.ppm && first.ppm.length > 16 ? parsePPM(first.ppm) : undefined;
+    const raw = first.ppm?.length ? parsePPM(first.ppm) : undefined;
     const info: Recording = {
       id: randomUUID(),
       generation,
@@ -378,7 +377,7 @@ export class Recorder {
       previousSize = "",
       changedAt = performance.now(),
       missedSince: number | undefined,
-      still: { count: number; pointer: string } | undefined;
+      still: { count: string; pointer: string } | undefined;
     const pointerKey = (p: Pointer | undefined) =>
       p
         ? `${Math.round(p.x)},${Math.round(p.y)},${p.clicks.map((c) => Math.round(c.ageMs / 40)).join()}`

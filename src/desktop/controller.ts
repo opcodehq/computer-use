@@ -109,12 +109,20 @@ export class DesktopController {
       clicks: this.clicks.map((c) => ({ x: c.x, y: c.y, ageMs: now - c.at })),
     };
   }
-  private saveWalkthrough(walkthrough: Walkthrough) {
-    return writeFile(
-      join(this.directory, walkthrough.id + ".walkthrough.json"),
-      JSON.stringify(walkthrough, null, 1),
-      { mode: 0o600 },
-    );
+  /** Replaced whole, so a write that breaks off leaves the last good one. */
+  private async saveWalkthrough(walkthrough: Walkthrough) {
+    const path = join(this.directory, walkthrough.id + ".walkthrough.json"),
+      draft = `${path}.${randomUUID()}`;
+    try {
+      await writeFile(draft, JSON.stringify(walkthrough, null, 1), {
+        flag: "wx",
+        mode: 0o600,
+      });
+      await rename(draft, path);
+    } catch (error) {
+      await unlink(draft).catch(() => {});
+      throw error;
+    }
   }
   /** Chapters say what someone was doing: for whoever started it, or may read recordings. */
   private mayReadWalkthrough(g: Grant, admin: boolean) {
@@ -207,15 +215,22 @@ export class DesktopController {
     const base = join(this.directory, walkthrough.id),
       video = base + ".mp4",
       filmed = ((await stat(video).catch(() => undefined))?.size ?? 0) > 0;
-    walkthrough.durationSeconds = Math.max(
-      recording.durationSeconds,
+    // Frames sent to an encoder that was killed may be missing from the video.
+    const readable =
       filmed && recording.state === "interrupted"
         ? await this.filmedSeconds(video).catch(() => 0)
-        : 0,
-      walkthrough.chapters.at(-1)?.startSeconds ?? 0,
-    );
+        : 0;
+    walkthrough.durationSeconds =
+      readable ||
+      Math.max(
+        recording.durationSeconds,
+        walkthrough.chapters.at(-1)?.startSeconds ?? 0,
+      );
     walkthrough.chapters = closeChapters(
-      walkthrough.chapters,
+      walkthrough.chapters.map((c) => ({
+        ...c,
+        startSeconds: Math.min(c.startSeconds, walkthrough.durationSeconds),
+      })),
       walkthrough.durationSeconds,
     );
     walkthrough.summary = summarize(walkthrough.chapters);
@@ -282,6 +297,7 @@ export class DesktopController {
       const settle = async (from: string, to: string) => {
         await rename(from, to);
         made.push(to);
+        check();
       };
       try {
         check();
@@ -754,7 +770,12 @@ export class DesktopController {
                 ? record.value.target.id
                 : (state.focusWindow ?? state.focus);
           }
-          for (const [index, step] of actions.entries()) {
+          for (const [index, prepared] of actions.entries()) {
+            // An earlier step may have moved the keyboard to an app that pastes differently.
+            const step =
+              batch && index > 0 && prepared.kind === "text"
+                ? await this.backend.prepareAction(placed[index]!)
+                : prepared;
             this.requireLease(grant, args.leaseId);
             if (admitted !== this.epoch)
               throw failure("lease_revoked", "Sequence control changed.");
@@ -1367,8 +1388,8 @@ export class DesktopController {
               "lease_conflict",
               `A walkthrough is already recording${this.mayReadWalkthrough(g, admin) ? `: "${title}"` : ""}. If it is yours or was left behind, call walkthrough.stop with id ${id} to finish and keep it, then start again.`,
             );
-          await this.finishWalkthrough(id).catch(() => {});
-          this.walkthrough = undefined;
+          // If that fails it stays open, so its stop can be repeated.
+          await this.finishWalkthrough(id);
         }
         const recording = await this.recorder.start(
           this.generation,
@@ -1379,7 +1400,10 @@ export class DesktopController {
             maxSeconds: a.maxSeconds as number,
             idleMs: a.idleMs as number,
             pointer: () => this.pointer(),
-            changes: async () => (await this.backend.quiet?.())?.count,
+            changes: async () => {
+              const now = await this.backend.quiet?.();
+              return now && `${now.helper ?? 0}:${now.count}`;
+            },
           },
         );
         if (!admin && !this.authority.valid(g.id)) {
@@ -1445,13 +1469,13 @@ export class DesktopController {
         stillOpen();
         const chapters = walkthrough.chapters;
         const open = async (title: string) => {
+          await this.linger(walkthrough);
+          stillOpen();
           if (chapters.length >= 200)
             throw failure(
               "invalid_request",
               "A walkthrough holds 200 chapters.",
             );
-          await this.linger(walkthrough);
-          stillOpen();
           chapters.push({
             index: chapters.length + 1,
             title,

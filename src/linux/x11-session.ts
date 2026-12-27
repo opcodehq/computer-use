@@ -8,6 +8,8 @@ import { failure } from "../desktop/protocol.js";
  * Mutations are never replayed either way. */
 export class X11Session {
   private child?: ChildProcessWithoutNullStreams;
+  /** How many helpers this session has started. */
+  starts = 0;
   private poisoned?: Error;
   private ending?: Promise<void>;
   private serial = 0;
@@ -64,6 +66,7 @@ export class X11Session {
   private start() {
     if (this.poisoned) throw this.poisoned;
     if (this.child) return;
+    this.starts++;
     const child = (this.child = spawn(this.helper, ["serve"], {
       env: this.env,
       stdio: "pipe",

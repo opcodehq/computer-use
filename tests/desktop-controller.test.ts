@@ -649,6 +649,20 @@ test("a batch types into a window it clicked, and never into one it did not", as
     assert.equal(stolen.completed, 1);
   });
 });
+test("a batch pastes the way the window it just clicked expects", async () => {
+  await batchCase(async (backend, batch) => {
+    backend.prepareAction = async (a) =>
+      a.kind === "text"
+        ? { ...a, pasteKey: backend.owner === 8 ? "Shift+Insert" : "Control+v" }
+        : a;
+    backend.onInput = (a) => {
+      if (a.kind === "click") backend.owner = 8;
+    };
+    await batch([click(200, 20), type("\u03c0")]);
+    const typed = backend.delivered.at(-1)!;
+    assert.equal("pasteKey" in typed && typed.pasteKey, "Shift+Insert");
+  });
+});
 test("batches refuse held input and points outside the image without sending anything", async () => {
   await batchCase(async (backend, batch) => {
     await assert.rejects(

@@ -314,7 +314,9 @@ test("an export that failed can be repeated after a restart, but not once it wor
 });
 test("a recording cut off by a kill gets its length from the video", async () => {
   await service(async ({ c, caller, restart }) => {
-    const { id } = await caller().call("walkthrough.start", { title: "Killed" });
+    const { id } = await caller().call("walkthrough.start", {
+      title: "Killed",
+    });
     const store = c.recorder.directory;
     const early = await readFile(join(store, id + ".json"), "utf8");
     assert.equal(JSON.parse(early).durationSeconds, 0);
@@ -327,6 +329,65 @@ test("a recording cut off by a kill gets its length from the video", async () =>
     const done = await caller().call("walkthrough.stop", { id });
     assert.equal(done.state, "failed");
     assert.equal(done.durationSeconds, 7.5);
+  });
+});
+test("chapters past the end of a cut-off video end with it", async () => {
+  await service(async ({ c, caller, restart }) => {
+    const { call } = caller();
+    const { id } = await call("walkthrough.start", {
+      title: "Killed late",
+      minChapterMs: 0,
+    });
+    await call("walkthrough.step", { id, title: "Lost" });
+    const store = c.recorder.directory,
+      saved = join(store, id + ".walkthrough.json"),
+      early = await readFile(join(store, id + ".json"), "utf8"),
+      save = c.close.bind(c);
+    c.close = async () => {
+      await save();
+      await writeFile(join(store, id + ".json"), early);
+      const late = JSON.parse(await readFile(saved, "utf8"));
+      late.chapters[0].startSeconds = 9;
+      await writeFile(saved, JSON.stringify(late));
+    };
+    await restart();
+    const done = await caller().call("walkthrough.stop", { id });
+    assert.equal(done.durationSeconds, 7.5);
+    assert.equal(done.chapters[0].startSeconds, 7.5);
+  });
+});
+test("a walkthrough that could not be finished is not lost to the next one", async () => {
+  await service(async ({ c, caller }) => {
+    const { call } = caller();
+    const { id } = await call("walkthrough.start", {
+      title: "First",
+      minChapterMs: 0,
+    });
+    await c.recorder.stop(id);
+    const page = join(c.recorder.directory, id + ".html");
+    await mkdir(page); // Its player page cannot be written.
+    await assert.rejects(call("walkthrough.start", { title: "Second" }));
+    await rm(page, { recursive: true });
+    assert.equal((await call("walkthrough.stop", { id })).title, "First");
+  });
+});
+test("chapters asked for at once still stop at 200, and saves leave no drafts", async () => {
+  await service(async ({ c, caller }) => {
+    const { call } = caller();
+    const { id } = await call("walkthrough.start", {
+      title: "Many",
+      minChapterMs: 0,
+    });
+    for (let i = 0; i < 198; i++)
+      await call("walkthrough.step", { id, title: "Step" });
+    const tried = await Promise.allSettled(
+      [1, 2, 3, 4].map(() => call("walkthrough.step", { id, title: "Last" })),
+    );
+    assert.equal(tried.filter((t) => t.status === "fulfilled").length, 2);
+    const kept = (await readdir(c.recorder.directory)).filter((f) =>
+      f.includes(".walkthrough.json"),
+    );
+    assert.deepEqual(kept, [id + ".walkthrough.json"]);
   });
 });
 test("an export replaces a readable file instead of writing into it", async () => {

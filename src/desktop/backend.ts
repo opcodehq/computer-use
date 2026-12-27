@@ -61,8 +61,11 @@ export interface DesktopBackend {
     focus: number;
     displayGeometry: Geometry;
   }>;
-  /** How long the screen has been still, or undefined when that is unknown. */
-  quiet?(): Promise<{ count: number; quietMs: number } | undefined>;
+  /** How long the screen has been still, or undefined when that is unknown.
+   * Counts only compare within one `helper`. */
+  quiet?(): Promise<
+    { count: number; quietMs: number; helper?: number } | undefined
+  >;
   /** Ids of every window at a desktop point, outermost first, menus included. */
   under?(x: number, y: number): Promise<number[]>;
   close?(): void;
@@ -195,13 +198,17 @@ export class X11Backend implements DesktopBackend {
       y: number;
     };
   }
-  async quiet(): Promise<{ count: number; quietMs: number } | undefined> {
+  async quiet(): Promise<
+    { count: number; quietMs: number; helper?: number } | undefined
+  > {
     const value = JSON.parse((await this.run(["changes"])).toString()) as {
       supported: boolean;
       count: number;
       quietMs: number;
     };
-    return value.supported ? value : undefined;
+    return value.supported
+      ? { ...value, helper: this.session?.starts }
+      : undefined;
   }
   private async frame(target: Target, sampleOnly: boolean, maxEdge = 0) {
     const raw = await this.run([
