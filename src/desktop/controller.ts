@@ -124,17 +124,32 @@ export class DesktopController {
       this.walkthroughGrant === g.id
     );
   }
+  /** Exists until the walkthrough's files were handed over. */
+  private openMark(id: string) {
+    return join(this.directory, id + ".open");
+  }
+  /** How long a video is, when the service was killed before it wrote that down. */
+  private async filmedSeconds(video: string) {
+    const { stdout } = await run(
+      process.env.CU_FFMPEG ?? "ffmpeg",
+      // prettier-ignore
+      ["-hide_banner", "-loglevel", "error", "-nostats", "-i", video, "-map", "0:v", "-c", "copy", "-progress", "pipe:1", "-f", "null", "-"],
+      { timeout: 30000 },
+    );
+    const at = [...stdout.matchAll(/^out_time_us=(\d+)$/gm)].at(-1)?.[1];
+    return Number(at ?? 0) / 1e6;
+  }
   /** One left open when the service stopped can still be finished by its id. */
   private async reopenWalkthrough() {
     for (const { id } of this.recorder.list()) {
+      if (!(await stat(this.openMark(id)).catch(() => undefined))) continue;
       const saved = await readFile(
         join(this.directory, id + ".walkthrough.json"),
         "utf8",
       )
         .then((data) => JSON.parse(data) as Walkthrough)
         .catch(() => undefined);
-      if (saved?.id === id && saved.state === "recording")
-        this.walkthrough = saved;
+      if (saved?.id === id) this.walkthrough = saved;
     }
   }
   private requireWalkthrough(id: string) {
@@ -192,9 +207,11 @@ export class DesktopController {
     const base = join(this.directory, walkthrough.id),
       video = base + ".mp4",
       filmed = ((await stat(video).catch(() => undefined))?.size ?? 0) > 0;
-    // The length was never written down if the service was killed; the chapters were.
     walkthrough.durationSeconds = Math.max(
       recording.durationSeconds,
+      filmed && recording.state === "interrupted"
+        ? await this.filmedSeconds(video).catch(() => 0)
+        : 0,
       walkthrough.chapters.at(-1)?.startSeconds ?? 0,
     );
     walkthrough.chapters = closeChapters(
@@ -252,26 +269,43 @@ export class DesktopController {
         if (!allowed())
           throw failure("permission_denied", "Recording authority changed.");
       };
+      // Written under new private names first, so nobody can have the file open already.
       // The grant may be withdrawn at any point here. Then nothing is left behind.
+      const draft = join(directory, `.${name}-${randomUUID()}`),
+        page = draft + ".page",
+        made: string[] = [];
+      const make = async (path: string, write: () => Promise<void>) => {
+        made.push(path);
+        await write();
+        check();
+      };
+      const settle = async (from: string, to: string) => {
+        await rename(from, to);
+        made.push(to);
+      };
       try {
         check();
-        await copyWhile(allowed, video, copies.video);
-        await copyWhile(allowed, files.chapters, copies.chapters);
-        check();
-        await writeFile(
-          copies.player,
-          playerPage(walkthrough, name + ".mp4"),
-          { mode: 0o600 },
+        await make(draft, () => copyWhile(allowed, video, draft));
+        await make(draft + ".json", () =>
+          copyWhile(allowed, files.chapters, draft + ".json"),
         );
-        check();
+        await make(page, () =>
+          writeFile(page, playerPage(walkthrough, name + ".mp4"), {
+            flag: "wx",
+            mode: 0o600,
+          }),
+        );
+        await settle(draft, copies.video);
+        await settle(draft + ".json", copies.chapters);
+        await settle(page, copies.player);
       } catch (error) {
-        for (const copy of Object.values(copies))
-          await unlink(copy).catch(() => {});
+        for (const path of made) await unlink(path).catch(() => {});
         throw error;
       }
       files = copies;
     }
     // Kept until here, so a stop that could not write its files can be repeated.
+    await unlink(this.openMark(walkthrough.id)).catch(() => {});
     this.walkthrough = undefined;
     this.walkthroughGrant = undefined;
     return { ...walkthrough, files };
@@ -1381,6 +1415,9 @@ export class DesktopController {
         this.minChapterMs = a.minChapterMs as number;
         // Written again at every chapter and at the end.
         await this.saveWalkthrough(this.walkthrough).catch(() => {});
+        await writeFile(this.openMark(recording.id), "", { mode: 0o600 }).catch(
+          () => {},
+        );
         return {
           id: recording.id,
           recording: true,
@@ -1392,6 +1429,12 @@ export class DesktopController {
         const { walkthrough, recording } = this.requireWalkthrough(
           a.id as string,
         );
+        // Its marks are one agent's judgement, so nobody else may add or change any.
+        if (!admin && this.walkthroughGrant !== g.id)
+          throw failure(
+            "permission_denied",
+            "Only the one who started this walkthrough can mark it.",
+          );
         const stillOpen = () => {
           if (this.finishing || recording.state !== "recording")
             throw failure(
@@ -1443,9 +1486,7 @@ export class DesktopController {
         await this.saveWalkthrough(walkthrough);
         return {
           chapter: current.index,
-          ...(this.mayReadWalkthrough(g, admin)
-            ? { title: current.title }
-            : {}),
+          title: current.title,
           status: current.status,
           atSeconds: current.startSeconds,
         };
@@ -1464,7 +1505,8 @@ export class DesktopController {
           a.directory as string | undefined,
           () => admin || this.authority.valid(g.id),
         );
-        if (readable) return done;
+        // Asked again: finishing takes a while, and access may have ended meanwhile.
+        if (readable && (admin || this.authority.valid(g.id))) return done;
         const { id, state, durationSeconds } = done;
         return {
           id,
@@ -1487,7 +1529,7 @@ export class DesktopController {
           throw failure("lease_conflict", "The walkthrough is being finished.");
         const deleted = await this.recorder.delete(id);
         if (this.walkthrough?.id === id) this.walkthrough = undefined;
-        for (const extra of [".walkthrough.json", ".html"])
+        for (const extra of [".walkthrough.json", ".html", ".open"])
           await unlink(join(this.directory, id + extra)).catch(() => {});
         return deleted;
       }

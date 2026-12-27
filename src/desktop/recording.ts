@@ -68,7 +68,7 @@ export async function copyWhile(
         yield chunk;
       }
     },
-    createWriteStream(to, { mode: 0o600 }),
+    createWriteStream(to, { flags: "wx", mode: 0o600 }),
   );
 }
 /** The encoder's frame size is fixed at the start, so a resized window is fitted into it. */
@@ -433,6 +433,17 @@ export class Recorder {
       await looking;
       await tick();
     };
+    /** There is no next frame to make up for the last one, so that one is tried again. */
+    const capture = async () => {
+      const until = performance.now() + 1000;
+      for (;;)
+        try {
+          return await this.capture(target);
+        } catch (error) {
+          if (!ending || performance.now() > until) throw error;
+          await new Promise((done) => setTimeout(done, 50));
+        }
+    };
     const look = async (initial?: Frame) => {
       if (this.active !== active || active.stopping) return;
       // With still time cut, the limit is on the video: an agent may think for longer than it films.
@@ -462,7 +473,11 @@ export class Recorder {
           const frame = unchanged
             ? undefined
             : (initial ??
-              (await this.capture(target).catch((error) => {
+              (await capture().catch((error) => {
+                if (ending) {
+                  info.error ??= "The last moment could not be filmed.";
+                  return undefined;
+                }
                 // One missed frame is not the end of the recording; a dead display is.
                 missedSince ??= performance.now();
                 if (performance.now() - missedSince > 2000) throw error;

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { readdirSync } from "node:fs";
 import {
   chmod,
   mkdir,
@@ -8,6 +8,7 @@ import {
   readdir,
   readFile,
   rm,
+  stat,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -51,6 +52,7 @@ const encoder = `#!/bin/sh
 for last; do :; done
 case "$last" in
   -encoders) echo libx264 ;;
+  -) echo out_time_us=7500000 ;;
   *.final) cp "\${last%.final}.mp4" "$last" ;;
   *) exec cat ;;
 esac
@@ -180,11 +182,18 @@ test("chapters and files are only for the one who started it or may read recordi
       .call("walkthrough.start", { title: "Mine" })
       .catch((e: Error) => e.message);
     assert.ok(String(refused).includes(id));
-    const checked = await other.call("walkthrough.check", { id, passed: true });
+    for (const [method, args] of [
+      ["check", { passed: false }],
+      ["step", { title: "Not mine" }],
+    ] as const)
+      await assert.rejects(
+        other.call("walkthrough." + method, { id, ...args }),
+        { code: "permission_denied" },
+      );
     const ended = await other.call("walkthrough.stop", { id });
     assert.equal(ended.state, "completed");
     assert.doesNotMatch(
-      JSON.stringify([refused, checked, ended]),
+      JSON.stringify([refused, ended]),
       /Payroll|salaries|\.mp4|chapters"/i,
     );
     ({ id } = await begin());
@@ -207,7 +216,7 @@ test("withdrawing access while files are copied out leaves none of them", async 
     const valid = c.authority.valid.bind(c.authority);
     let begun = false;
     c.authority.valid = (g) => {
-      if (g === grantId && existsSync(out + `/export-${id.slice(0, 8)}.mp4`)) {
+      if (g === grantId && readdirSync(out).length) {
         begun = true;
         c.authority.revoke(grantId);
       }
@@ -262,11 +271,12 @@ test("a video that broke off is reported as failed, with what was filmed", async
 });
 test("a walkthrough left open by a restart can still be finished", async () => {
   await service(async ({ restart, caller }) => {
-    const { id } = await caller().call("walkthrough.start", {
+    const { call } = caller();
+    const { id } = await call("walkthrough.start", {
       title: "Long one",
       minChapterMs: 0,
     });
-    await caller().call("walkthrough.step", { id, title: "Before" });
+    await call("walkthrough.step", { id, title: "Before" });
     await restart();
     const done = await caller().call("walkthrough.stop", { id });
     assert.deepEqual(
@@ -274,5 +284,95 @@ test("a walkthrough left open by a restart can still be finished", async () => {
       ["Before"],
     );
     assert.ok((await readFile(done.files.video)).length > 0);
+  });
+});
+test("an export that failed can be repeated after a restart, but not once it worked", async () => {
+  await service(async ({ restart, out, caller }) => {
+    const { id } = await caller().call("walkthrough.start", {
+      title: "Retry",
+      minChapterMs: 0,
+    });
+    await chmod(out, 0o500);
+    await assert.rejects(
+      caller().call("walkthrough.stop", { id, directory: out }),
+    );
+    await chmod(out, 0o700);
+    await restart();
+    const done = await caller().call("walkthrough.stop", {
+      id,
+      directory: out,
+    });
+    assert.equal(done.state, "completed");
+    await restart();
+    await assert.rejects(caller().call("walkthrough.stop", { id }), {
+      code: "not_found",
+    });
+  });
+});
+test("a recording cut off by a kill gets its length from the video", async () => {
+  await service(async ({ c, caller, restart }) => {
+    const { id } = await caller().call("walkthrough.start", { title: "Killed" });
+    const store = c.recorder.directory;
+    const early = await readFile(join(store, id + ".json"), "utf8");
+    assert.equal(JSON.parse(early).durationSeconds, 0);
+    const save = c.close.bind(c);
+    c.close = async () => {
+      await save();
+      await writeFile(join(store, id + ".json"), early); // As a kill leaves it.
+    };
+    await restart();
+    const done = await caller().call("walkthrough.stop", { id });
+    assert.equal(done.state, "failed");
+    assert.equal(done.durationSeconds, 7.5);
+  });
+});
+test("an export replaces a readable file instead of writing into it", async () => {
+  await service(async ({ out, caller }) => {
+    const { call } = caller();
+    const { id } = await call("walkthrough.start", { title: "Shared" });
+    const path = join(out, `shared-${id.slice(0, 8)}.mp4`);
+    await writeFile(path, "", { mode: 0o644 });
+    const { open } = await import("node:fs/promises");
+    const reader = await open(path, "r");
+    try {
+      await call("walkthrough.stop", { id, directory: out });
+      assert.equal((await reader.stat()).size, 0);
+      assert.equal((await stat(path)).mode & 0o777, 0o600);
+      assert.equal((await readdir(out)).length, 3);
+    } finally {
+      await reader.close();
+    }
+  });
+});
+test("a last frame that fails once is tried again, and a lost one is reported", async () => {
+  for (const forGood of [false, true])
+    await service(async ({ screen, caller }) => {
+      const { call } = caller();
+      const { id } = await call("walkthrough.start", {
+        title: "Ending",
+        fps: 2,
+        minChapterMs: 0,
+      });
+      await new Promise((done) => setTimeout(done, 100));
+      screen.color = 200;
+      screen.broken = true;
+      if (!forGood) setTimeout(() => (screen.broken = false), 120);
+      const done = await call("walkthrough.stop", { id });
+      const last = (await readFile(done.files.video)).at(-1);
+      assert.equal(last === 200, !forGood);
+      assert.equal(done.error === undefined, !forGood);
+    });
+});
+test("losing access while a walkthrough is finished hides its chapters", async () => {
+  await service(async ({ c, caller }) => {
+    const { call, id: grantId } = caller();
+    const { id } = await call("walkthrough.start", { title: "Payroll" });
+    const stop = c.recorder.stop.bind(c.recorder);
+    c.recorder.stop = async (...args) => {
+      c.authority.revoke(grantId);
+      return stop(...args);
+    };
+    const done = await call("walkthrough.stop", { id });
+    assert.doesNotMatch(JSON.stringify(done), /Payroll|\.mp4/);
   });
 });

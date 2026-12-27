@@ -252,7 +252,8 @@ agent's own judgement, and the files say so.
 no longer open is refused, so a late one cannot mark or end another agent's video.
 The error for a second `walkthrough.start` gives the open one's `id`. Titles,
 notes and file paths go only to the grant that started the walkthrough or one with
-`recording-read`; others can still end it. If the grant is withdrawn while copies
+`recording-read`, and only the starting grant can add or judge chapters; others can
+still end it. If the grant is withdrawn while copies
 are being made in `directory`, copying stops and the copies are removed.
 
 A recording that broke off has `state: "failed"` and an `error`, with whatever was
