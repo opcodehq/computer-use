@@ -35,7 +35,7 @@ test('preview routes Stop once and exits cleanly when its window closes early', 
   } finally {await rm(dir,{recursive:true,force:true});}
 });
 
-test('a resumed persistent preview accepts another Stop request', async () => {
+test('a resumed persistent preview accepts another Stop request', {timeout:20000}, async () => {
   const dir=await mkdtemp(join(tmpdir(),'cu-preview-resume-'));
   try {
     const path=join(dir,'preview');
@@ -43,7 +43,8 @@ test('a resumed persistent preview accepts another Stop request', async () => {
     let stops=0;
     const preview=await openTaskPreview(path,()=>stops++,()=>{});
     preview!.send({state:'starting',message:'Start'});
-    for(let i=0;i<50&&stops<1;i++)await new Promise(r=>setTimeout(r,10));
+    // macOS can take seconds to start a script it has not seen before.
+    for(let i=0;i<1000&&stops<1;i++)await new Promise(r=>setTimeout(r,10));
     assert.equal(stops,1);
     preview!.send({state:'resumed',message:'Resumed'});
     for(let i=0;i<50&&stops<2;i++)await new Promise(r=>setTimeout(r,10));

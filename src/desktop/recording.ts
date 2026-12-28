@@ -118,8 +118,10 @@ export class Recorder {
   private starting = false;
   private startingTask?: Promise<Recording>;
   private encoderCheck?: Promise<boolean>;
-  available() {
-    return (this.encoderCheck ??= new Promise<boolean>((resolve) =>
+  /** Only a yes is remembered: a slow first start, or ffmpeg installed later, must
+   * not turn recording off until the service restarts. */
+  async available() {
+    const check = (this.encoderCheck ??= new Promise<boolean>((resolve) =>
       execFile(
         this.encoder,
         ["-encoders"],
@@ -127,6 +129,9 @@ export class Recorder {
         (error, stdout) => resolve(!error && stdout.includes("libx264")),
       ),
     ));
+    const found = await check;
+    if (!found && this.encoderCheck === check) this.encoderCheck = undefined;
+    return found;
   }
   private items = new Map<string, Recording>();
   constructor(

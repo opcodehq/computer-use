@@ -48,6 +48,7 @@ class Fixture extends X11Backend {
     this.delivered.push(a);
     if (this.block)
       await new Promise<void>((_, reject) => {
+        if (s.aborted) return reject(Error("cancelled"));
         s.addEventListener("abort", () => reject(Error("cancelled")), {
           once: true,
         });
@@ -94,7 +95,9 @@ test("one controller, takeover cancels queued input and releases held keys; fres
       assert.equal((error as { code: string }).code, "outcome_unknown");
       return true;
     });
-    await new Promise((r) => setTimeout(r, 10));
+    // Until the key press is held up in the driver; how long that takes varies.
+    while (!backend.delivered.length)
+      await new Promise((r) => setTimeout(r, 1));
     const queued = c.call(
       request("input", {
         leaseId: lease.id,

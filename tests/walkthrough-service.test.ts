@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readdirSync } from "node:fs";
 import {
@@ -9,13 +10,16 @@ import {
   readFile,
   rm,
   stat,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { after, before, test } from "node:test";
+import { promisify } from "node:util";
 import { X11Backend } from "../src/desktop/backend.js";
 import { DesktopController } from "../src/desktop/controller.js";
+import { Recorder } from "../src/desktop/recording.js";
 import { scopes } from "../src/desktop/protocol.js";
 
 const width = 320,
@@ -57,6 +61,15 @@ case "$last" in
   *) exec cat ;;
 esac
 `;
+/** One file for all tests: macOS can take seconds to start a script it has not seen before. */
+let tools: string, encoderPath: string;
+before(async () => {
+  tools = await mkdtemp(join(tmpdir(), "cu-encoder-"));
+  encoderPath = join(tools, "encoder");
+  await writeFile(encoderPath, encoder, { mode: 0o700 });
+  await promisify(execFile)(encoderPath, ["-encoders"]);
+});
+after(() => rm(tools, { recursive: true, force: true }));
 type Reply = Record<string, any>;
 async function service(
   use: (s: {
@@ -74,11 +87,9 @@ async function service(
   const root = await mkdtemp(join(tmpdir(), "cu-walkthrough-")),
     store = join(root, "store"),
     out = join(root, "out"),
-    before = process.env.CU_FFMPEG;
+    ffmpeg = process.env.CU_FFMPEG;
   await mkdir(out);
-  await writeFile(join(root, "encoder"), encoder);
-  await chmod(join(root, "encoder"), 0o700);
-  process.env.CU_FFMPEG = join(root, "encoder");
+  process.env.CU_FFMPEG = encoderPath;
   const screen = new Screen("", { DISPLAY: ":9" });
   const open = async () => {
     const c = new DesktopController(screen, randomUUID(), store);
@@ -109,8 +120,8 @@ async function service(
     });
   } finally {
     await c.close();
-    if (before === undefined) delete process.env.CU_FFMPEG;
-    else process.env.CU_FFMPEG = before;
+    if (ffmpeg === undefined) delete process.env.CU_FFMPEG;
+    else process.env.CU_FFMPEG = ffmpeg;
     await rm(root, { recursive: true, force: true });
   }
 }
@@ -408,7 +419,18 @@ test("an export replaces a readable file instead of writing into it", async () =
     }
   });
 });
-test("a last frame that fails once is tried again, and a lost one is reported", async () => {
+test("an encoder that was missing at first is found once it is there", async () => {
+  await service(async ({ c, out }) => {
+    const late = join(out, "ffmpeg"),
+      recorder = new Recorder(c.recorder.directory, async () => ({}) as any, late);
+    assert.equal(await recorder.available(), false);
+    await symlink(encoderPath, late);
+    assert.equal(await recorder.available(), true);
+  });
+});
+// Longer than the recorder waits for a stuck encoder, so that a stall is reported as one
+// instead of as a timeout, after which Bun also fails every test file that follows.
+test("a last frame that fails once is tried again, and a lost one is reported", { timeout: 20000 }, async () => {
   for (const forGood of [false, true])
     await service(async ({ screen, caller }) => {
       const { call } = caller();
@@ -424,7 +446,8 @@ test("a last frame that fails once is tried again, and a lost one is reported", 
       const done = await call("walkthrough.stop", { id });
       const last = (await readFile(done.files.video)).at(-1);
       assert.equal(last === 200, !forGood);
-      assert.equal(done.error === undefined, !forGood);
+      assert.equal(done.state, "completed", done.error);
+      assert.equal(done.error === undefined, !forGood, done.error);
     });
 });
 test("losing access while a walkthrough is finished hides its chapters", async () => {

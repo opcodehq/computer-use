@@ -51,19 +51,14 @@ test("cancelling one request ends its helper, never replays it, and leaves the d
   await assert.rejects(session.request(["closed"]));
 });
 test("protocol mismatch poisons the session without replay", async () => {
-  for (const mode of ["bad"]) {
-    const session = new X11Session(helper, process.env),
-      abort = new AbortController();
-    const first = session.request([mode], abort.signal);
-    const timer = setTimeout(() => abort.abort(), 60);
-    try {
-      await assert.rejects(first);
-      await assert.rejects(session.request(["never-replay"]));
-      assert.equal(session.timings.length, 0);
-    } finally {
-      clearTimeout(timer);
-      session.close();
-    }
+  // Nothing cancels the request: only the helper's bad reply may end it.
+  const session = new X11Session(helper, process.env);
+  try {
+    await assert.rejects(session.request(["bad"]), { code: "invalid_frame" });
+    await assert.rejects(session.request(["never-replay"]));
+    assert.equal(session.timings.length, 0);
+  } finally {
+    session.close();
   }
 });
 test("shared PPM parsing rejects truncation and uses the same RGB grid for validation", () => {
