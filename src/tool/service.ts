@@ -29,13 +29,41 @@ export const jevSelector = (getKey: () => string | undefined): Selector => async
 export const selectWithJev = jevSelector(() => process.env.TYPESAFE_API_KEY);
 
 /** How this session reads windows unless a call asks for every element. */
-export type ScanDefaults = { collapse?: boolean; nodeLimit?: number };
+export type ScanDefaults = { collapse?: boolean; nodeLimit?: number;
+  /** Run declared batches inside the Mac helper: one request, one final read. */
+  nativeBatch?: boolean };
+/** A window's pixels, in the coordinate space point actions use. */
+export type ObservedImage = { base64: string; mimeType: string; width: number; height: number };
+const ImageSchema = Schema.Struct({ data: Schema.String, mimeType: Schema.String, width: Schema.Number, height: Schema.Number });
+const deliveryOptions = (input: Record<string, unknown>) => ({
+  ...(input.policy === 'takeover' || input.policy === 'background' ? { policy: input.policy } : {}),
+  ...(typeof input.route === 'string' ? { route: input.route } : {}),
+  ...(input.restore === true ? { restore: true } : {}),
+});
+/** A point action as the helper names it. Coordinates are pixels in the observed image. */
+export function pointAction(raw: unknown): Record<string, unknown> {
+  const action = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const number = (key: string) => { const value = action[key]; if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error(`Point action needs a numeric ${key}.`); return value; };
+  switch (action.kind) {
+    case 'click': return { kind: 'clickPoint', x: number('x'), y: number('y') };
+    case 'doubleClick': return { kind: 'clickPoint', x: number('x'), y: number('y'), count: 2 };
+    case 'rightClick': return { kind: 'clickPoint', x: number('x'), y: number('y'), button: 'right' };
+    case 'hover': return { kind: 'clickPoint', x: number('x'), y: number('y'), hover: true };
+    case 'drag': return { kind: 'dragPoint', x: number('x'), y: number('y'), toX: number('toX'), toY: number('toY') };
+    case 'scroll': return { kind: 'scrollPoint', x: number('x'), y: number('y'), dx: Math.trunc(Number(action.dx ?? 0)), dy: Math.trunc(Number(action.dy ?? 0)) };
+    case 'type': if (typeof action.text !== 'string' || !action.text || action.text.length > 8000) throw new Error('Supply 1–8000 characters of exact text.'); return { kind: 'typeText', text: action.text };
+    case 'key': if (typeof action.key !== 'string' || !/^[A-Za-z0-9+]{1,40}$/.test(action.key)) throw new Error('Supply a key such as Enter or Meta+a.'); return { kind: 'pressKey', key: action.key };
+    default: throw new Error('Point action kind must be click, doubleClick, rightClick, hover, drag, scroll, type or key.');
+  }
+}
 /** A wait outlasts these: the window may be readable again a moment later. */
 const transient = new Set(['DriverBusy', 'DriverTimeout', 'ObservationFailed']);
 
 export class DesktopTool {
   private busy = false;
   private latest?: Snapshot;
+  /** The observation whose image point actions may address. */
+  private imaged?: string;
   private history: string[] = [];
   private historyScope = '';
   private remember(event: Record<string, unknown>) {
@@ -56,6 +84,7 @@ export class DesktopTool {
   async call(name: string, input: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
     if(this.batchBusy)throw new Error('A declared batch is still running.');
     if(name!=='batch')return this.callOne(name,input,signal);
+    if(this.scan.nativeBatch)return this.nativeBatch(input,signal);
     const steps=input.steps;
     const before=this.latest;
     if(!before||before.id!==input.snapshotId||!Array.isArray(steps)||steps.length<1||steps.length>8)
@@ -98,6 +127,79 @@ export class DesktopTool {
       return {status:'stopped',completed:results.length,remaining:steps.length-results.length,
         error:error instanceof Error?error.message:'Batch stopped',steps:results,next:'Observe current state. Never replay the batch.'};
     } finally {this.batchBusy=false;}
+  }
+  /** The whole batch in one helper request. Refs stay those of the one observation. */
+  private async nativeBatch(input: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+    if (this.busy) throw new Error('Desktop is busy. Wait for the current call before issuing another.');
+    const before = this.latest, steps = input.steps;
+    if (!before || before.id !== input.snapshotId || !Array.isArray(steps) || steps.length < 1 || steps.length > 16)
+      throw new Error('Batch requires a fresh snapshot and one to sixteen declared steps.');
+    const node = (ref: unknown) => {
+      const found = before.nodes.find(n => n.ref === ref && n.enabled && n.value !== '[secure]' && n.role !== 'AXSecureTextField');
+      if (!found) throw new Error('Every batch step must name an enabled, non-secure ref from the observation, or be a point step.');
+      return found;
+    };
+    const actions: Record<string, unknown>[] = [];
+    for (const step of steps as Record<string, unknown>[]) {
+      if (!step || typeof step !== 'object') throw new Error('Invalid batch step.');
+      const settle = Number.isInteger(step.settleMs) ? { settleMs: step.settleMs } : {};
+      if (step.tool === 'point') {
+        const action = pointAction(step.action);
+        if (!['typeText', 'pressKey'].includes(String(action.kind)) && this.imaged !== before.id) throw new Error('Pointer steps need an observation taken with image=true.');
+        actions.push({ ...action, ...settle }); continue;
+      }
+      const target = node(step.ref);
+      const ref = target.ref;
+      switch (step.tool) {
+        case 'execute': {
+          const operation = String(step.operation ?? 'press');
+          if (!['press', 'focus', 'setValue', 'insertText'].includes(operation) || !target.actions.includes(operation === 'press' ? 'AXPress' : operation)) throw new Error('A batch ref does not support its operation.');
+          if (!['press', 'focus'].includes(operation) && typeof step.text !== 'string') throw new Error('Text operations require exact caller-supplied text.');
+          actions.push({ kind: operation, ref, ...(typeof step.text === 'string' ? { text: step.text } : {}), ...settle }); break;
+        }
+        case 'click': actions.push({ kind: target.actions.includes('AXPress') && (before.windowOnScreen === false || !target.frame) ? 'press' : 'backgroundClick', ref, ...settle }); break;
+        case 'type': if (typeof step.text !== 'string' || !step.text || step.text.length > 8000) throw new Error('Supply 1–8000 characters of exact text.'); actions.push({ kind: 'backgroundText', ref, text: step.text, ...settle }); break;
+        case 'key': if (typeof step.key !== 'string') throw new Error('Unsupported named key.'); actions.push({ kind: 'backgroundKey', ref, text: step.key, ...settle }); break;
+        case 'pointer': {
+          if (!['doubleClick', 'rightClick', 'hover', 'drag'].includes(String(step.gesture))) throw new Error('Pointer step needs a gesture.');
+          actions.push({ kind: step.gesture, ref, ...(step.gesture === 'drag' ? { targetRef: node(step.targetRef).ref } : {}), ...settle }); break;
+        }
+        case 'select_text': actions.push({ kind: 'selectText', ref, start: step.start, length: step.length, ...settle }); break;
+        case 'scroll': actions.push({ kind: 'scroll', ref, direction: step.direction, ...settle }); break;
+        case 'menu': actions.push({ kind: 'menu', ref, ...settle }); break;
+        case 'paste': actions.push({ kind: 'paste', ref, payload: await pastePayload(step), ...settle }); break;
+        default: throw new Error('Unsupported batch step.');
+      }
+    }
+    this.busy = true; this.batchBusy = true;
+    const startedAt = performance.now();
+    try {
+      signal?.throwIfAborted();
+      this.latest = undefined; this.imaged = undefined;
+      this.progress('acting', undefined, before);
+      const wantImage = input.image === true;
+      let reply: Record<string, unknown>;
+      try {
+        reply = await this.request('batch', { snapshotId: before.id, steps: actions, image: wantImage, ...deliveryOptions(input),
+          ...(this.scan.nodeLimit === undefined ? {} : { nodeLimit: this.scan.nodeLimit }), ...(this.scan.collapse ? { collapse: true } : {}) }, signal) as Record<string, unknown>;
+      } catch (error) {
+        signal?.throwIfAborted();
+        // The request itself failed, so how far it got is unknown.
+        if (error instanceof Error && 'delivery' in error && error.delivery === 'notDispatched') throw error;
+        return { status: 'stopped', completed: 0, total: actions.length, steps: [], error: error instanceof Error ? error.message : 'Batch stopped', delivery: 'unknown', next: 'Observe current state. Never replay the batch.' };
+      }
+      const { snapshot: raw, ...rest } = reply;
+      let snapshot: Snapshot | undefined, image: ObservedImage | undefined;
+      if (raw && typeof raw === 'object') {
+        snapshot = { ...Schema.decodeUnknownSync(SnapshotSchema)(raw), app: before.app };
+        const pixels = (raw as { image?: unknown }).image;
+        if (wantImage && Schema.is(ImageSchema)(pixels)) image = { base64: pixels.data, mimeType: pixels.mimeType, width: pixels.width, height: pixels.height };
+        this.latest = snapshot; this.imaged = image ? snapshot.id : undefined;
+        this.progress('observed', undefined, snapshot);
+      }
+      this.remember({ event: 'batch', outcome: rest.status, completed: rest.completed, total: rest.total });
+      return { ...rest, timingMs: { total: Math.round(performance.now() - startedAt) }, ...(snapshot ? { snapshot } : {}), ...(image ? { image } : {}) };
+    } finally { this.busy = false; this.batchBusy = false; }
   }
   private async callOne(name: string, input: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
     if (this.busy) throw new Error('Desktop is busy. Wait for the current call before issuing another.');
@@ -150,11 +252,11 @@ export class DesktopTool {
       if (name === 'input-permission') return await request('requestInputMonitoring');
       if (name === 'permission') return await request('requestAccessibility');
       if (name === 'capture-permission') return await request('requestScreenRecording');
-      if (!['capture', 'observe', 'wait', 'windows', 'act', 'execute', 'key', 'click', 'type', 'input', 'pointer', 'select_text', 'scroll', 'menu', 'paste'].includes(name)) throw new Error(`Unknown command: ${name}`);
+      if (!['capture', 'observe', 'wait', 'windows', 'act', 'execute', 'key', 'click', 'type', 'input', 'point', 'pointer', 'select_text', 'scroll', 'menu', 'paste'].includes(name)) throw new Error(`Unknown command: ${name}`);
       const args = Schema.decodeUnknownSync(Schema.Struct({
         start: Schema.optional(Schema.Number), length: Schema.optional(Schema.Number), direction: Schema.optional(Schema.String), imagePath: Schema.optional(Schema.String), filePath: Schema.optional(Schema.String),
         gesture: Schema.optional(Schema.Literals(['doubleClick','rightClick','hover','drag'])), targetRef: Schema.optional(Schema.String),
-        outputPath: Schema.optional(Schema.String), action: Schema.optional(Schema.Unknown),
+        outputPath: Schema.optional(Schema.String), action: Schema.optional(Schema.Unknown), image: Schema.optional(Schema.Boolean), maxEdge: Schema.optional(Schema.Number),
         candidateRefs: Schema.optional(Schema.Array(Schema.String)), expectedOutput: Schema.optional(Schema.String),
         outputOnly: Schema.optional(Schema.Boolean), waitText: Schema.optional(Schema.String), timeoutMs: Schema.optional(Schema.Number), match: Schema.optional(Schema.Literals(['contains','exactLine'])),
         windowId: Schema.optional(Schema.Number), nodeLimit: Schema.optional(Schema.Number),
@@ -172,15 +274,26 @@ export class DesktopTool {
       if (name === 'windows') return await request('windows', { pid });
       let pinnedWindow = args.windowId ?? (this.latest?.pid === pid ? this.latest.windowId : undefined);
       let observationImage: string | undefined;
+      let pixels: ObservedImage | undefined, pixelsError: unknown;
+      const routing = deliveryOptions(input);
+      // Local detection reads its own capture, so the two are never mixed in one observation.
+      const wantImage = args.image === true && !args.visual && process.platform === 'darwin';
+      const withPixels = <T extends Record<string, unknown>>(result: T) => ({ ...result, ...(pixels ? { image: pixels } : {}), ...(pixelsError ? { imageError: pixelsError } : {}) });
       const nodeLimit = args.nodeLimit ?? this.scan.nodeLimit;
       const observe = async () => {
-        this.latest = undefined;
-        const semantic = Schema.decodeUnknownSync(SnapshotSchema)(await request('snapshot', { pid, ...(pinnedWindow === undefined ? {} : { windowId: pinnedWindow }), ...(nodeLimit === undefined ? {} : { nodeLimit }),
-          ...(this.scan.collapse && args.detail !== 'full' ? { collapse: true } : {}), ...(args.includeText && args.detail !== 'full' ? { textLimit: 20_000 } : {}) }));
+        this.latest = undefined; this.imaged = undefined; pixels = undefined; pixelsError = undefined;
+        const raw = await request(wantImage ? 'observe' : 'snapshot', { pid, ...(wantImage ? { image: true, ...(args.maxEdge === undefined ? {} : { maxEdge: args.maxEdge }) } : {}), ...(pinnedWindow === undefined ? {} : { windowId: pinnedWindow }), ...(nodeLimit === undefined ? {} : { nodeLimit }),
+          ...(this.scan.collapse && args.detail !== 'full' ? { collapse: true } : {}), ...(args.includeText && args.detail !== 'full' ? { textLimit: 20_000 } : {}) });
+        const semantic = Schema.decodeUnknownSync(SnapshotSchema)(raw);
+        if (wantImage && raw && typeof raw === 'object') {
+          const captured = (raw as { image?: unknown; imageError?: unknown });
+          if (Schema.is(ImageSchema)(captured.image)) pixels = { base64: captured.image.data, mimeType: captured.image.mimeType, width: captured.image.width, height: captured.image.height };
+          else pixelsError = captured.imageError ?? { code: 'CaptureFailed', message: 'No image returned.' };
+        }
         const { snapshot: observed, image } = await addVisualObservation(semantic, request, args);
         const snapshot = { ...observed, app: target.name };
         observationImage = image;
-        this.latest = snapshot;
+        this.latest = snapshot; this.imaged = pixels ? snapshot.id : undefined;
         this.progress('observed', undefined, snapshot);
         const scope = JSON.stringify([snapshot.pid, snapshot.windowId, snapshot.title]);
         if (scope !== this.historyScope) { this.history = []; this.historyScope = scope; }
@@ -265,12 +378,33 @@ export class DesktopTool {
         return { status: 'notObserved', dispatched: false, message: 'Expected text was not observed; this does not prove absence in a partial tree.', timingMs: timings(),
           ...(snapshot ? { snapshot } : {}), ...(observationError ? { observationError } : {}) };
       }
-      const usesRefs = ['execute', 'key', 'click', 'type', 'input', 'pointer', 'select_text', 'scroll', 'menu', 'paste'].includes(name) || args.candidateRefs !== undefined;
+      const usesRefs = ['execute', 'key', 'click', 'type', 'input', 'point', 'pointer', 'select_text', 'scroll', 'menu', 'paste'].includes(name) || args.candidateRefs !== undefined;
+      const observed = usesRefs ? this.imaged : undefined;
       const before = usesRefs ? this.latest : await observe();
       if (!before || before.pid !== pid || (args.windowId !== undefined && before.windowId !== args.windowId) || (usesRefs && before.id !== args.snapshotId)) throw new Error('Stale snapshot. Observe this app again before executing an exact ref.');
       const scope = JSON.stringify([before.pid, before.windowId, before.title]);
       if (scope !== this.historyScope) { this.history = []; this.historyScope = scope; }
-      if (name === 'observe') return input.includeImage === true && observationImage ? { snapshot: before, image: { base64: observationImage } } : before;
+      if (name === 'observe') return wantImage ? withPixels({ snapshot: before }) : input.includeImage === true && observationImage ? { snapshot: before, image: { base64: observationImage } } : before;
+      if (name === 'point') {
+        if (process.platform !== 'darwin') throw new Error('Point actions are for Mac windows. Use input on an isolated Linux desktop.');
+        const action = pointAction(args.action);
+        if (!['typeText', 'pressKey'].includes(String(action.kind)) && observed !== before.id) throw new Error('Pointer actions need the latest observation taken with image=true. Observe with image first.');
+        this.latest = undefined; this.imaged = undefined;
+        this.progress('acting', undefined, before);
+        let result: unknown;
+        try { result = await request('execute', { snapshotId: before.id, action, ...routing }); }
+        catch (error) {
+          if (!(error instanceof Error) || !('delivery' in error) || !['unknown', 'dispatchedUnverified'].includes(String(error.delivery))) throw error;
+          this.progress('observing');
+          let snapshot: Snapshot | undefined;
+          try { snapshot = await observe(); } catch { signal?.throwIfAborted(); }
+          return withPixels({ status: 'outcomeUnknown', dispatched: true, delivery: { delivery: 'unknown', message: error.message }, timingMs: timings(), ...(snapshot ? { snapshot } : {}) });
+        }
+        this.remember({ event: 'action', action: `point ${String(action.kind)}`, outcome: 'dispatched' });
+        this.progress('observing');
+        const snapshot = await observe();
+        return withPixels({ status: 'dispatchedUnverified', dispatched: true, result, timingMs: timings(), snapshot });
+      }
       if (['select_text','scroll','menu','paste'].includes(name)) {
         const node = before.nodes.find(n=>n.ref===args.ref && n.enabled && n.value!=='[secure]' && n.role!=='AXSecureTextField');
         if(!node || before.source!=='ax')throw new Error('Native editing requires a fresh non-secure accessibility control.');
@@ -283,9 +417,9 @@ export class DesktopTool {
         this.progress('acting',undefined,before);
         const result=await request('execute',{snapshotId:before.id,action:{kind,ref:node.ref,
           ...(name==='select_text'?{start:args.start,length:args.length}:{}),
-          ...(name==='scroll'?{direction:args.direction}:{}),...(payload?{payload}:{})}});
+          ...(name==='scroll'?{direction:args.direction}:{}),...(payload?{payload}:{})},...routing});
         this.progress('observing');
-        return {status:'dispatchedUnverified',result,snapshot:await observe()};
+        return withPixels({status:'dispatchedUnverified',result,snapshot:await observe()});
       }
       if (name === 'pointer') {
         const node=before.nodes.find(n=>n.ref===args.ref && n.enabled && n.value!=='[secure]' && n.frame);
@@ -294,9 +428,9 @@ export class DesktopTool {
         const candidate: Candidate={id:'pointer',description:args.gesture,action:{kind:args.gesture,ref:node.ref,...(destination?{targetRef:destination.ref}:{})}};
         this.latest=undefined;this.progress('acting',candidate,before);
         let result: unknown;
-        try { result=await request('execute',{snapshotId:before.id,action:candidate.action}); }
+        try { result=await request('execute',{snapshotId:before.id,action:candidate.action,...routing}); }
         catch (error) { return await recoverOffScreen(error); }
-        this.progress('observing');return {status:'dispatchedUnverified',result,snapshot:await observe()};
+        this.progress('observing');return withPixels({status:'dispatchedUnverified',result,snapshot:await observe()});
       }
       if (name === 'input') {
         if (before.source !== 'visual' && !(before.accessibilityBackend==='atspi' && before.visual && before.visual.model!=='unavailable')) throw new Error('Raw input requires a current isolated Linux screenshot. Inspect with visual=true first.');
@@ -363,7 +497,7 @@ export class DesktopTool {
       this.latest = undefined;
       let delivery: unknown;
       let uncertain = false;
-      try { delivery = await request('execute', { snapshotId: before.id, action: selected.action, animate: this.interactionMode === 'foreground' && args.animate === true }); }
+      try { delivery = await request('execute', { snapshotId: before.id, action: selected.action, animate: this.interactionMode === 'foreground' && args.animate === true, ...deliveryOptions(input) }); }
       catch (error) {
         if (error instanceof Error && 'code' in error && error.code === 'WindowOffScreen' && 'delivery' in error && error.delivery === 'notDispatched') return await recoverOffScreen(error);
         if (!(error instanceof Error) || !('delivery' in error) || !['unknown', 'dispatchedUnverified'].includes(String(error.delivery))) { this.remember({ event: 'action', action: actionSummary, outcome: 'refused' }); throw error; }
@@ -390,8 +524,8 @@ export class DesktopTool {
           matchedRefs: outputRefs(snapshot, args.expectedOutput),
         };
         this.remember({ event: 'result', action: actionSummary, outcome: uncertain ? 'unknownDelivery' : stateChanged ? 'stateChanged' : 'noObservedChange', verification: verification.status });
-        return { status: uncertain ? 'outcomeUnknown' : 'dispatchedUnverified', dispatched: true, selectionSource, selection, selected, delivery,
-          candidateCount: candidates.length, stateChanged, verification, timingMs: timings(), snapshot };
+        return withPixels({ status: uncertain ? 'outcomeUnknown' : 'dispatchedUnverified', dispatched: true, selectionSource, selection, selected, delivery,
+          candidateCount: candidates.length, stateChanged, verification, timingMs: timings(), snapshot });
       }
       catch {
         this.remember({ event: 'result', action: actionSummary, outcome: 'observationFailed' });

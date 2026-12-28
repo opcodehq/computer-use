@@ -6,7 +6,31 @@ import ApplicationServices
 
 /// LaunchServices owns this process, keeping capture and AX under one app identity.
 @main struct HelperMain {
-    @MainActor static var busy = false
+    /// Work on one app does not hold up work on another. Real input, which moves
+    /// the one pointer and keyboard focus, excludes everything.
+    @MainActor static var busyApps = Set<pid_t>()
+    @MainActor static var busyAll = false
+    enum Scope: Equatable { case none, app(pid_t), all }
+    @MainActor static func scope(_ method: String, _ request: [String: Any], _ driver: Driver) -> Scope {
+        switch method {
+        case "previewFrame", "previewStop", "apps", "changes", "status", "installedApps", "inputState", "desktopKeys", "detectImage", "helperShutdown": return .none
+        case "snapshot", "observe", "windows", "captureWindow":
+            guard let pid = request["pid"] as? Int, pid > 0, pid <= Int(Int32.max) else { return .none }
+            return .app(pid_t(pid))
+        case "screenshot", "detect", "cancel": return driver.targetPID > 0 ? .app(driver.targetPID) : .none
+        case "execute", "batch":
+            if driver.foregroundAllowed || driver.takeover(request) || driver.targetPID <= 0 { return .all }
+            return .app(driver.targetPID)
+        default: return .all
+        }
+    }
+    @MainActor static func free(_ scope: Scope) -> Bool {
+        switch scope {
+        case .none: return true
+        case .app(let pid): return !busyAll && !busyApps.contains(pid)
+        case .all: return !busyAll && busyApps.isEmpty
+        }
+    }
     @MainActor static var guide: Process?
     @MainActor static var activeClients = 0
     // Blocking sockets must not occupy Swift's cooperative executor: enough
@@ -76,16 +100,23 @@ import ApplicationServices
             // These touch no observation or input state, so a viewer polling frames
             // never collides with the agent's own request, nor the agent with it.
             let method = request["method"] as? String ?? ""
-            let exclusive = !["previewFrame", "previewStop", "apps", "changes"].contains(method)
+            let scope = scope(method, request, driver)
             // Reading can wait its turn. Input is refused instead: what it was
             // decided on may have changed by then.
-            if ["snapshot", "windows", "status", "screenshot"].contains(method) {
-                for _ in 0..<200 where busy { try? await Task.sleep(nanoseconds: 15_000_000) }
+            if ["snapshot", "observe", "windows", "screenshot", "captureWindow"].contains(method) {
+                for _ in 0..<200 where !free(scope) { try? await Task.sleep(nanoseconds: 15_000_000) }
             }
-            guard !busy || !exclusive else { throw DriverFailure(code: "DriverBusy", message: "Another connection is using the Mac driver. Retry after its request finishes.") }
-            if request["method"] as? String == "helperShutdown" { exit(0) }
-            if exclusive { busy = true }
-            defer { if exclusive { busy = false } }
+            guard free(scope) else { throw DriverFailure(code: "DriverBusy", message: "Another connection is using this app or the whole desktop. Retry after its request finishes.") }
+            if request["method"] as? String == "helperShutdown" {
+                guard !busyAll, busyApps.isEmpty else { throw DriverFailure(code: "DriverBusy", message: "The helper is in use.") }
+                exit(0)
+            }
+            if case .app(let pid) = scope { busyApps.insert(pid) }
+            if scope == .all { busyAll = true }
+            defer {
+                if case .app(let pid) = scope { busyApps.remove(pid) }
+                if scope == .all { busyAll = false }
+            }
             if request["method"] as? String == "requestAccessibility" { showPermissionGuide("accessibility") }
             if request["method"] as? String == "requestScreenRecording" { showPermissionGuide("screenRecording") }
             if request["method"] as? String == "requestInputMonitoring" { showPermissionGuide("inputMonitoring") }
@@ -147,7 +178,7 @@ import ApplicationServices
             activeClients += 1
             let driver = Driver()
             Task { @MainActor in
-                defer { driver.closePreview(); driver.closeChangeWatch(); Darwin.close(client); activeClients -= 1 }
+                defer { driver.closePreview(); driver.closeCapture(); driver.closeChangeWatch(); Darwin.close(client); activeClients -= 1 }
                 var buffer = Data()
                 while let chunk = await readChunk(client) {
                     buffer.append(chunk)

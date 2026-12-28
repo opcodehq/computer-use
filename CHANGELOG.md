@@ -10,6 +10,16 @@
 - Looking at the screen while a click moves the keyboard to another field no longer fails at random; it looks again.
 - Plain typing in a batch no longer waits for the screen to settle.
 - New walkthroughs: `walkthrough.start`, `.step`, `.check` and `.stop` record a video with named, timed chapters and pass or fail marks. The pointer and its clicks are drawn in, and time the screen stood still is cut. Short chapters hold their last picture so a person can follow. You get an MP4 with the chapters inside it, a JSON chapter list and a player page that opens from disk. Every call after the start names its walkthrough by `id`. Linux only.
+- `desktop_observe` with `image: true` returns the window as a JPEG taken with the same observation as the controls (`maxEdge`, default 1280). Capture uses one long-lived stream per window, so repeat reads take tens of milliseconds, work for windows behind others, and answer at once when nothing changed.
+- New `desktop_point` (Mac): click, double-click, right-click, hover, drag, scroll, type and key at pixels of that image, for windows that expose no usable controls. Pointer actions are refused unless the image is from the latest observation and the window has not moved.
+- One delivery ladder for every action: accessibility first, then events addressed to the app, then real input. Real input is used only with `policy: "takeover"` (or `CU_INPUT_POLICY=takeover`); it brings the window forward, acts, and can put focus back. Results name the route taken.
+- `desktop_batch` on Mac runs up to 16 steps inside the helper in one request against the refs of one observation, waits after each step until the app stops announcing changes, and returns one fresh observation. `CU_NATIVE_BATCH=0` restores the previous step-by-step path.
+- Actions settle on the app's own change notifications instead of a fixed pause.
+- Two agents can act in different apps at once; reads no longer fail as busy while another app is being driven. Takeover actions still run one at a time.
+- `screenshot` falls back to the stream when a one-shot capture fails, which happened for large windows on this build of macOS.
+- The installed driver command is self-contained and no longer points into the checkout it was installed from. `cu install --shim-only` repairs it without touching the helper app or its permissions. `cu doctor` names a broken shim or an outdated helper and the command that fixes it.
+- Signing uses stable identifiers and, with `CU_CODESIGN_IDENTITY`, a real identity so macOS permissions survive updates. Without it the build is ad-hoc signed and says so.
+- The helper reports `protocol: 2`; the proxy refuses to drive an older helper and says to reinstall.
 - MCP observations are compact by default: window tabs, up to 60 controls with exact refs, and some text, with anything left out counted. `desktop_observe` gains `query`, `includeText` and `detail: "full"`. CLI sessions are unchanged.
 - Batch Mac accessibility attributes, read siblings concurrently with deterministic assembly, and skip unnecessary probes while preserving secure-field checks and nonempty container values. Read tabs and toolbars before page content can exhaust the scan budget.
 - Reduce MCP startup by bundling command dependencies; keep the main thread available for previews during native scans.

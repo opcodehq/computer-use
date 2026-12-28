@@ -4,7 +4,7 @@ import { SnapshotSchema, type Event } from '../shared/contracts.js';
 
 type Preview = { send(event: Event): void; close(): Promise<void>; capture?<T>(run:()=>Promise<T>):Promise<T> };
 type Call = (method: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>;
-const writes = new Set(['execute', 'type', 'key', 'click', 'act', 'launch', 'input', 'pointer', 'select_text', 'scroll', 'menu', 'paste', 'batch']);
+const writes = new Set(['execute', 'type', 'key', 'click', 'act', 'launch', 'input', 'point', 'pointer', 'select_text', 'scroll', 'menu', 'paste', 'batch']);
 const visible = new Set(['workflow', 'browser', 'preview', 'inspect', 'observe', 'capture', 'wait', ...writes]);
 
 /** One host-agent session owns input, refs and its display-only preview. */

@@ -88,6 +88,7 @@
     "VISION.md",
     "scripts/setup-model.mjs",
     "scripts/setup-macos.mjs",
+    "scripts/driver-shim.mjs",
     "examples/",
     "native/linux/accessibility.c",
     "native/linux/preview.c"

@@ -54,6 +54,71 @@ final class BackgroundInput {
         symbol(sky, "CGEventSetWindowLocation", LocalPointFunction.self) != nil &&
         symbol(sky, "SLEventSetIntegerValueField", FieldFunction.self) != nil
     }
+    func supportsKeyboard() -> Bool {
+        symbol(sky, "SLEventPostToPid", PostFunction.self) != nil && symbol(sky, "SLEventSetIntegerValueField", FieldFunction.self) != nil
+    }
+    /// Quartz limits a key event's Unicode payload, so text goes in short pieces
+    /// that never split a character.
+    static func chunks(_ text: String) -> [String] {
+        var result: [String] = [], chunk = ""
+        for scalar in text.unicodeScalars {
+            let next = String(scalar)
+            if (chunk + next).utf16.count > 20 { result.append(chunk); chunk = "" }
+            chunk += next
+        }
+        if !chunk.isEmpty { result.append(chunk) }
+        return result
+    }
+    /// Any key strokes, then text, to one window of one process. The caller has
+    /// already checked that this window has the app's keyboard.
+    func type(pid: pid_t, windowID: CGWindowID, strokes: [(CGKeyCode, CGEventFlags)], text: String?) async throws {
+        guard let post = symbol(sky, "SLEventPostToPid", PostFunction.self),
+              let field = symbol(sky, "SLEventSetIntegerValueField", FieldFunction.self),
+              let window = windowInfo(windowID), window[kCGWindowOwnerPID as String] as? Int == Int(pid) else {
+            throw DriverFailure(code: "BackgroundUnavailable", message: "Background keyboard transport or exact window ownership unavailable.")
+        }
+        let payloads: [(CGKeyCode, String?, CGEventFlags)] = strokes.map { ($0.0, nil, $0.1) } + Self.chunks(text ?? "").map { (0, $0, []) }
+        guard !payloads.isEmpty else { throw DriverFailure(code: "InvalidRequest", message: "Nothing to type.") }
+        let source = CGEventSource(stateID: .privateState)
+        let events = try payloads.flatMap { code, text, flags -> [CGEvent] in
+            try [true, false].map { down in
+                guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { throw DriverFailure(code: "BackgroundUnavailable", message: "Cannot create keyboard event.") }
+                event.flags = flags
+                for (key, value): (UInt32, Int64) in [(40,Int64(pid)),(51,Int64(windowID)),(91,Int64(windowID)),(92,Int64(windowID))] { field(event, key, value) }
+                if let text { let units = Array(text.utf16); units.withUnsafeBufferPointer { event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: $0.baseAddress!) } }
+                return event
+            }
+        }
+        // Long text takes seconds; other connections keep being served meanwhile.
+        for start in stride(from: 0, to: events.count, by: 2) {
+            try postEvents(Array(events[start..<min(start + 2, events.count)]), pid: pid, post: post, spacing: 0.004)
+            if start + 2 < events.count {
+                do { try await Task.sleep(nanoseconds: 6_000_000) }
+                catch { throw DriverFailure(code: "InputInterrupted", message: "Typing was interrupted part way. Observe before another action.", delivery: "dispatchedUnverified") }
+            }
+        }
+    }
+    /// Scroll lines at a point inside one window. Positive dy moves the content down the page.
+    func scroll(pid: pid_t, windowID: CGWindowID, frame: CGRect, point: CGPoint, dx: Int, dy: Int) throws {
+        guard let post = symbol(sky, "SLEventPostToPid", PostFunction.self),
+              let local = symbol(sky, "CGEventSetWindowLocation", LocalPointFunction.self),
+              let field = symbol(sky, "SLEventSetIntegerValueField", FieldFunction.self),
+              frame.contains(point), let window = windowInfo(windowID), window[kCGWindowOwnerPID as String] as? Int == Int(pid) else {
+            throw DriverFailure(code: "BackgroundUnavailable", message: "Scroll requires exact window ownership and geometry.")
+        }
+        try requireOnScreen(windowID)
+        let source = CGEventSource(stateID: .privateState)
+        guard let moved = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left),
+              let wheel = CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2, wheel1: Int32(-dy), wheel2: Int32(-dx), wheel3: 0) else {
+            throw DriverFailure(code: "BackgroundUnavailable", message: "Could not construct scroll events.")
+        }
+        wheel.location = point
+        for event in [moved, wheel] {
+            for (key, value): (UInt32, Int64) in [(40,Int64(pid)),(51,Int64(windowID)),(91,Int64(windowID)),(92,Int64(windowID))] { field(event, key, value) }
+            local(event, point.x - frame.minX, point.y - frame.minY)
+        }
+        try postEvents([moved, wheel], pid: pid, post: post, spacing: 0.015)
+    }
     /// Key/button releases survive cancellation; an interrupted partial sequence
     /// is reported as uncertain rather than retried through another actuator.
     private func postEvents(_ events: [CGEvent], pid: pid_t, post: PostFunction, spacing: Double, delays: [Double]? = nil) throws {

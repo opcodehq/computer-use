@@ -24,6 +24,65 @@ The broker connects to the installed helper's private, same-user Unix socket; it
 does not run a standalone driver under a new permission identity. An older helper
 must be updated before it understands the shared desktop methods.
 
+### What `cu install` writes
+
+- `~/Library/Application Support/Opcode/CU Driver.app`: the helper that owns the
+  macOS permissions (bundle ID `com.opcodehq.cu.driver`).
+- `~/.cache/opcodehq/cu/VERSION/darwin-ARCH/desktop-driver`: a small shell entry
+  that the CLI starts. It runs `helper-proxy.mjs`, a copy stored beside it, so the
+  checkout or package that ran the install can be moved or deleted afterwards.
+  The entry uses the `node` found on `PATH` when it runs and falls back to the
+  interpreter that ran the install, because version managers remove old ones.
+
+If `cu doctor` reports that the driver entry runs a file that no longer exists,
+run `cu install --shim-only`. That rewrites the two cache files and does not
+rebuild or re-sign the helper app, so its permission grants are untouched.
+
+The CLI and the helper agree on a protocol number, which the helper reports in
+its status reply. When the installed helper is older than the CLI, `cu doctor`
+shows a required **Helper version** item and every other command fails with
+`HelperOutdated` before anything is sent to the old helper. Run `cu install` to
+rebuild it. While developing the helper itself, `CU_SKIP_HELPER_PROTOCOL=1`
+turns the check off.
+
+The local detector is the one part still tied to the installing package: the
+helper's `vision.json` records the package's `dist/vision-worker.mjs`, which
+needs that package's `node_modules`. Run `cu install` again after moving it.
+
+### Signing, so permissions survive rebuilds
+
+macOS ties Accessibility, Screen Recording and Input Monitoring grants to the
+helper's code signature. Without a certificate the helper is ad-hoc signed and
+pinned to its bundle ID, which is the best available but can still lose grants
+when it is rebuilt; the installer prints a warning when it does this. To keep
+grants across rebuilds, sign with a certificate from your Apple developer team:
+
+```sh
+security find-identity -v -p codesigning        # list the identities you hold
+CU_CODESIGN_IDENTITY="Developer ID Application: Example Corp (TEAMID)" cu install
+```
+
+With `CU_CODESIGN_IDENTITY` set, the helper and its nested `permission-guide`
+are signed with that identity, a fixed identifier, a secure timestamp and the
+hardened runtime. No entitlements are needed: the private frameworks the helper
+opens are Apple-signed, which the hardened runtime allows, and it loads no
+third-party libraries, creates no executable memory and sends no Apple Events.
+Grants given to an ad-hoc build do not carry over to the first signed build;
+grant them once more and they then persist.
+
+A signed helper that is copied to other Macs must also be notarized, or
+Gatekeeper blocks it. After a Developer ID build, run
+`CU_NOTARY_PROFILE=YOUR_PROFILE bash scripts/notarize-macos-helper.sh`. It
+checks the signature, submits the app with `notarytool`, staples the ticket and
+writes a zip under `release/`. The profile is created once with
+`xcrun notarytool store-credentials` and stays in your keychain. A helper built
+and used on the same Mac does not need notarization.
+
+To inspect a build without touching the installed helper, set both
+`CU_INSTALL_ROOT` (receives `CU Driver.app` and `models/`) and `CU_NATIVE_DIR`
+(receives the driver entry and binaries) to scratch directories and run
+`node scripts/setup-macos.mjs` after `bun run build`.
+
 Start a broker with a lifecycle identifier you retain for this desktop session:
 
 ```sh
