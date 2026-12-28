@@ -1,20 +1,44 @@
 import { createHash, randomUUID } from "node:crypto";
-import { readFile, rename, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { execFile } from "node:child_process";
+import {
+  chmod,
+  lstat,
+  readFile,
+  rename,
+  stat,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
+import { promisify } from "node:util";
 import { z } from "zod";
 import { Authority, type Grant } from "./authority.js";
 import type { DesktopBackend, Geometry } from "./backend.js";
+import type { ImageOptions } from "../linux/capture.js";
 import { Presence } from "./presence.js";
 import {
   Action,
+  type BatchStep,
   failure,
+  type ImageRequest,
   methodArguments,
   type Observation,
   type Request,
   scopes,
   Target,
 } from "./protocol.js";
-import { Recorder } from "./recording.js";
+import { copyWhile, Recorder } from "./recording.js";
+import {
+  type Chapter,
+  chapterMetadata,
+  close as closeChapters,
+  playerPage,
+  rippleMs,
+  slug,
+  summarize,
+  type Walkthrough,
+} from "./walkthrough.js";
+const run = promisify(execFile);
 
 type Lease = {
   id: string;
@@ -26,6 +50,16 @@ type Lease = {
   expiresAt: number;
 };
 type Frame = Awaited<ReturnType<DesktopBackend["capture"]>>;
+type Stop = { index: number; code: string; message: string; delivery: string };
+/** Which listed window a point lands on. The list runs back to front. */
+function windowAt(windows: Geometry[], x: number, y: number) {
+  const hit = [...windows]
+    .reverse()
+    .find(
+      (w) => x >= w.x && y >= w.y && x < w.x + w.width && y < w.y + w.height,
+    );
+  return hit && [hit.id, hit.x, hit.y, hit.width, hit.height].join();
+}
 export class DesktopController {
   readonly authority: Authority;
   readonly recorder: Recorder;
@@ -59,6 +93,239 @@ export class DesktopController {
   private cache = new Map<string, { hash: string; result: Promise<unknown> }>();
   private timer: ReturnType<typeof setInterval>;
   private recorderGrant?: string;
+  private walkthrough?: Walkthrough;
+  private walkthroughGrant?: string;
+  private minChapterMs = 0;
+  private finishing = false;
+  private clicks: { x: number; y: number; at: number }[] = [];
+  /** Where to draw the pointer in a recording. Captures do not include it. */
+  private async pointer() {
+    const now = performance.now();
+    this.clicks = this.clicks.filter((c) => now - c.at < rippleMs);
+    const { x, y } = await this.backend.state();
+    return {
+      x,
+      y,
+      clicks: this.clicks.map((c) => ({ x: c.x, y: c.y, ageMs: now - c.at })),
+    };
+  }
+  /** Replaced whole, so a write that breaks off leaves the last good one. */
+  private async saveWalkthrough(walkthrough: Walkthrough) {
+    const path = join(this.directory, walkthrough.id + ".walkthrough.json"),
+      draft = `${path}.${randomUUID()}`;
+    try {
+      await writeFile(draft, JSON.stringify(walkthrough, null, 1), {
+        flag: "wx",
+        mode: 0o600,
+      });
+      await rename(draft, path);
+    } catch (error) {
+      await unlink(draft).catch(() => {});
+      throw error;
+    }
+  }
+  /** Chapters say what someone was doing: for whoever started it, or may read recordings. */
+  private mayReadWalkthrough(g: Grant, admin: boolean) {
+    return (
+      admin ||
+      g.scopes.includes("recording-read") ||
+      this.walkthroughGrant === g.id
+    );
+  }
+  /** Exists until the walkthrough's files were handed over. */
+  private openMark(id: string) {
+    return join(this.directory, id + ".open");
+  }
+  /** How long a video is, when the service was killed before it wrote that down. */
+  private async filmedSeconds(video: string) {
+    const { stdout } = await run(
+      process.env.CU_FFMPEG ?? "ffmpeg",
+      // prettier-ignore
+      ["-hide_banner", "-loglevel", "error", "-nostats", "-i", video, "-map", "0:v", "-c", "copy", "-progress", "pipe:1", "-f", "null", "-"],
+      { timeout: 30000 },
+    );
+    const at = [...stdout.matchAll(/^out_time_us=(\d+)$/gm)].at(-1)?.[1];
+    return Number(at ?? 0) / 1e6;
+  }
+  /** One left open when the service stopped can still be finished by its id. */
+  private async reopenWalkthrough() {
+    for (const { id } of this.recorder.list()) {
+      if (!(await stat(this.openMark(id)).catch(() => undefined))) continue;
+      const saved = await readFile(
+        join(this.directory, id + ".walkthrough.json"),
+        "utf8",
+      )
+        .then((data) => JSON.parse(data) as Walkthrough)
+        .catch(() => undefined);
+      if (saved?.id === id) this.walkthrough = saved;
+    }
+  }
+  private requireWalkthrough(id: string) {
+    const walkthrough = this.walkthrough;
+    if (walkthrough?.id !== id)
+      throw failure(
+        "not_found",
+        "That walkthrough is not open. Use the id walkthrough.start returned, or start one.",
+      );
+    const recording = this.recorder.get(walkthrough.id);
+    return { walkthrough, recording };
+  }
+  /** Agents act faster than people can watch, so a short chapter lingers on its result. */
+  private async linger(walkthrough: Walkthrough) {
+    const current = walkthrough.chapters[walkthrough.chapters.length - 1];
+    if (current && this.minChapterMs)
+      await this.recorder.hold(
+        walkthrough.id,
+        current.startSeconds + this.minChapterMs / 1000,
+      );
+  }
+  private async finishWalkthrough(
+    id: string,
+    directory?: string,
+    allowed = () => true,
+  ) {
+    const { walkthrough } = this.requireWalkthrough(id);
+    if (this.finishing)
+      throw failure("lease_conflict", "The walkthrough is being finished.");
+    this.finishing = true;
+    try {
+      return await this.publishWalkthrough(walkthrough, directory, allowed);
+    } finally {
+      this.finishing = false;
+    }
+  }
+  private async publishWalkthrough(
+    walkthrough: Walkthrough,
+    directory: string | undefined,
+    allowed: () => boolean,
+  ) {
+    if (directory !== undefined) {
+      const place = isAbsolute(directory)
+        ? await lstat(directory).catch(() => undefined)
+        : undefined;
+      if (!place?.isDirectory() || place.uid !== process.getuid?.())
+        throw failure(
+          "invalid_request",
+          "directory must be an existing absolute directory owned by this user.",
+        );
+    }
+    await this.recorder.finalFrame(walkthrough.id);
+    await this.linger(walkthrough);
+    const recording = await this.recorder.stop(walkthrough.id);
+    const base = join(this.directory, walkthrough.id),
+      video = base + ".mp4",
+      filmed = ((await stat(video).catch(() => undefined))?.size ?? 0) > 0;
+    // Frames sent to an encoder that was killed may be missing from the video.
+    const readable =
+      filmed && recording.state === "interrupted"
+        ? await this.filmedSeconds(video).catch(() => 0)
+        : 0;
+    walkthrough.durationSeconds =
+      readable ||
+      Math.max(
+        recording.durationSeconds,
+        walkthrough.chapters.at(-1)?.startSeconds ?? 0,
+      );
+    walkthrough.chapters = closeChapters(
+      walkthrough.chapters.map((c) => ({
+        ...c,
+        startSeconds: Math.min(c.startSeconds, walkthrough.durationSeconds),
+      })),
+      walkthrough.durationSeconds,
+    );
+    walkthrough.summary = summarize(walkthrough.chapters);
+    // A video that broke off is kept and can be watched, but it is not a completed one.
+    const whole = recording.state === "completed" && filmed;
+    walkthrough.state = whole ? "completed" : "failed";
+    walkthrough.error =
+      recording.error ?? (whole ? undefined : "The recording ended early.");
+    if (filmed)
+      try {
+        // Chapters go into the file itself, and it becomes seekable from the start.
+        await writeFile(base + ".chapters", chapterMetadata(walkthrough), {
+          mode: 0o600,
+        });
+        await run(
+          process.env.CU_FFMPEG ?? "ffmpeg",
+          // prettier-ignore
+          ["-hide_banner", "-loglevel", "error", "-y", "-i", video, "-f", "ffmetadata", "-i", base + ".chapters",
+           "-map", "0:v", "-map_metadata", "1", "-map_chapters", "1", "-c", "copy", "-movflags", "+faststart", "-f", "mp4", base + ".final"],
+          { timeout: 60000 },
+        );
+        await chmod(base + ".final", 0o600);
+        await rename(base + ".final", video);
+      } catch {
+        walkthrough.error ??=
+          "Chapters could not be written into the video; they are in the JSON and the player.";
+        await unlink(base + ".final").catch(() => {});
+      } finally {
+        await unlink(base + ".chapters").catch(() => {});
+      }
+    await this.saveWalkthrough(walkthrough);
+    await writeFile(
+      base + ".html",
+      playerPage(walkthrough, walkthrough.id + ".mp4"),
+      { mode: 0o600 },
+    );
+    let files = {
+      video,
+      chapters: base + ".walkthrough.json",
+      player: base + ".html",
+    };
+    if (directory !== undefined) {
+      const name = `${slug(walkthrough.title)}-${walkthrough.id.slice(0, 8)}`,
+        out = join(directory, name);
+      const copies = {
+        video: out + ".mp4",
+        chapters: out + ".json",
+        player: out + ".html",
+      };
+      const check = () => {
+        if (!allowed())
+          throw failure("permission_denied", "Recording authority changed.");
+      };
+      // Written under new private names first, so nobody can have the file open already.
+      // The grant may be withdrawn at any point here. Then nothing is left behind.
+      const draft = join(directory, `.${name}-${randomUUID()}`),
+        page = draft + ".page",
+        made: string[] = [];
+      const make = async (path: string, write: () => Promise<void>) => {
+        made.push(path);
+        await write();
+        check();
+      };
+      const settle = async (from: string, to: string) => {
+        await rename(from, to);
+        made.push(to);
+        check();
+      };
+      try {
+        check();
+        await make(draft, () => copyWhile(allowed, video, draft));
+        await make(draft + ".json", () =>
+          copyWhile(allowed, files.chapters, draft + ".json"),
+        );
+        await make(page, () =>
+          writeFile(page, playerPage(walkthrough, name + ".mp4"), {
+            flag: "wx",
+            mode: 0o600,
+          }),
+        );
+        await settle(draft, copies.video);
+        await settle(draft + ".json", copies.chapters);
+        await settle(page, copies.player);
+      } catch (error) {
+        for (const path of made) await unlink(path).catch(() => {});
+        throw error;
+      }
+      files = copies;
+    }
+    // Kept until here, so a stop that could not write its files can be repeated.
+    await unlink(this.openMark(walkthrough.id)).catch(() => {});
+    this.walkthrough = undefined;
+    this.walkthroughGrant = undefined;
+    return { ...walkthrough, files };
+  }
   constructor(
     readonly backend: DesktopBackend,
     generation: string,
@@ -66,7 +333,12 @@ export class DesktopController {
   ) {
     this.authority = new Authority(generation);
     this.presence = new Presence(this.authority);
-    this.recorder = new Recorder(directory, (t) => this.capture(t));
+    this.recorder = new Recorder(directory, (t) => {
+      // Recording wants each frame fresh, and only its pixels.
+      if (this.frame && performance.now() - this.frame.at > 30)
+        this.frame = undefined;
+      return this.capture(t, { format: "raw" });
+    });
     this.timer = setInterval(() => {
       this.presence.sweep();
       if (this.fenced && !this.fenceTask && Date.now() >= this.retryFenceAt)
@@ -91,6 +363,7 @@ export class DesktopController {
   }
   async init() {
     await this.recorder.init();
+    await this.reopenWalkthrough();
     try {
       const held = JSON.parse(
         await readFile(join(this.directory, "held-input.json"), "utf8"),
@@ -129,17 +402,18 @@ export class DesktopController {
     await rename(path + ".tmp", path);
   }
 
-  async capture(target: Target): Promise<Frame> {
-    const key = JSON.stringify(target);
+  async capture(target: Target, image?: ImageOptions): Promise<Frame> {
+    const key = JSON.stringify(image ? { target, image } : target);
     if (this.frame?.key === key && performance.now() - this.frame.at < 100)
       return this.frame.value;
     if (this.captureFlight) {
       if (this.captureKey === key) return this.captureFlight;
-      await this.captureFlight;
-      return this.capture(target);
+      // Someone else's failed capture is not this one's.
+      await this.captureFlight.catch(() => {});
+      return this.capture(target, image);
     }
     this.captureKey = key;
-    const task = this.backend.capture(target);
+    const task = this.backend.capture(target, image);
     this.captureFlight = task;
     try {
       const value = await task;
@@ -158,13 +432,48 @@ export class DesktopController {
       if (this.captureFlight === task) this.captureFlight = undefined;
     }
   }
-  async observe(grant: Grant, target: Target): Promise<Observation> {
+  /** Waits until the screen stops changing. `before` is the change count from
+   * just before the action; an app that never answers costs only `first`. */
+  private async settle(
+    before: number | undefined,
+    wait: { quiet: number; first: number; most: number },
+    signal?: AbortSignal,
+  ) {
+    const started = performance.now(),
+      elapsed = () => performance.now() - started;
+    if (wait.most <= 0) return;
+    while (elapsed() < wait.most) {
+      signal?.throwIfAborted();
+      const now =
+        before === undefined ? undefined : await this.backend.quiet?.();
+      if (!now) {
+        // Without change reports this is only a pause, not a readiness signal.
+        await new Promise((r) => setTimeout(r, Math.min(wait.most, 150)));
+        return;
+      }
+      if (
+        now.count !== before
+          ? now.quietMs >= wait.quiet
+          : elapsed() >= wait.first
+      )
+        return;
+      await new Promise((r) => setTimeout(r, 12));
+    }
+  }
+  async observe(
+    grant: Grant,
+    target: Target,
+    image?: ImageRequest,
+  ): Promise<Observation> {
     const {
       png,
+      mimeType,
+      image: delivered,
       geometry,
       sample,
       focus: capturedFocus,
-    } = await this.capture(target);
+    } = await this.capture(target, image);
+    const size = delivered ?? geometry;
     const focus = capturedFocus ?? (await this.backend.state()).focus;
     const value: Observation = {
       observationId: randomUUID(),
@@ -175,9 +484,9 @@ export class DesktopController {
       capturedAt: new Date().toISOString(),
       capturedMonotonicMs: performance.now(),
       image: {
-        mimeType: "image/png",
-        width: geometry.width,
-        height: geometry.height,
+        mimeType: mimeType ?? "image/png",
+        width: size.width,
+        height: size.height,
         base64: png.toString("base64"),
       },
       desktopBounds: {
@@ -187,8 +496,8 @@ export class DesktopController {
         height: geometry.height,
       },
       imageToDesktop: {
-        scaleX: 1,
-        scaleY: 1,
+        scaleX: geometry.width / size.width,
+        scaleY: geometry.height / size.height,
         offsetX: geometry.x,
         offsetY: geometry.y,
       },
@@ -302,7 +611,10 @@ export class DesktopController {
     const lease = this.requireLease(grant, args.leaseId);
     const admitted = lease.epoch;
     let action = Action.parse(args.action);
-    const sequence = args.sequenceActions as Action[] | undefined;
+    const batch = args.batch as BatchStep[] | undefined;
+    const sequence =
+      batch?.map((step) => step.action) ??
+      (args.sequenceActions as Action[] | undefined);
     const observationId = z.string().parse(args.observationId);
     if (this.queued >= 16) throw failure("overloaded", "Input queue is full.");
     this.queued++;
@@ -367,24 +679,29 @@ export class DesktopController {
             "stale_observation",
             "Keyboard focus changed. Observe again.",
           );
-        if ("x" in action) {
-          for (const [x, y] of [
-            [action.x, action.y],
-            ...(action.kind === "drag" ? [[action.toX, action.toY]] : []),
-          ])
-            if (
-              x! < 0 ||
-              y! < 0 ||
-              x! >= geometry.width ||
-              y! >= geometry.height
-            )
-              throw failure(
-                "invalid_coordinates",
-                "Coordinates must be inside the delivered image.",
-              );
-        }
+        const { width, height } = record.value.image,
+          { scaleX, scaleY } = record.value.imageToDesktop;
+        // Points arrive in the delivered image and leave in the target's own pixels.
+        const place = (x: number, y: number) => {
+          if (x < 0 || y < 0 || x >= width || y >= height)
+            throw failure(
+              "invalid_coordinates",
+              "Coordinates must be inside the delivered image.",
+            );
+          return [
+            scaleX === 1 ? x : Math.floor((Math.floor(x) + 0.5) * scaleX),
+            scaleY === 1 ? y : Math.floor((Math.floor(y) + 0.5) * scaleY),
+          ] as const;
+        };
+        const placed = (sequence ?? [action]).map((a) => {
+          if (!("x" in a)) return a;
+          const [x, y] = place(a.x, a.y);
+          if (a.kind !== "drag") return { ...a, x, y };
+          const [toX, toY] = place(a.toX, a.toY);
+          return { ...a, x, y, toX, toY };
+        });
         const actions = await Promise.all(
-          (sequence ?? [action]).map((a) => this.backend.prepareAction(a)),
+          placed.map((a) => this.backend.prepareAction(a)),
         );
         // Recheck after asynchronous preparation: takeover may have fenced this call.
         this.requireLease(grant, args.leaseId);
@@ -400,11 +717,47 @@ export class DesktopController {
         this.active = { abort, done };
         const deadline = setTimeout(
           () => abort.abort(),
-          Math.max(1, Math.min(10000, currentLease.expiresAt - Date.now())),
+          Math.max(
+            1,
+            Math.min(
+              batch ? 60000 : 10000,
+              currentLease.expiresAt - Date.now(),
+            ),
+          ),
         );
         const steps: { index: number; delivery: string }[] = [];
         let sequenceFocusWindow: number | undefined;
+        // Refused before anything was sent, so control and state are still sound.
+        let refused = false;
+        const origin = record.value.imageToDesktop;
+        let layout: Geometry[] = [];
+        const beneath = new Map<string, string>();
+        const ends = (step: Action) =>
+          "x" in step
+            ? [
+                [step.x, step.y] as const,
+                ...(step.kind === "drag"
+                  ? [[step.toX, step.toY] as const]
+                  : []),
+              ].map(
+                ([x, y]) => [x + origin.offsetX, y + origin.offsetY] as const,
+              )
+            : [];
+        const under = async (x: number, y: number) =>
+          (await this.backend.under?.(x, y))?.join() ?? "";
         try {
+          if (batch)
+            try {
+              layout = await this.backend.windows();
+              for (const at of actions.slice(1).flatMap(ends))
+                beneath.set(at.join(), await under(...at));
+            } catch {
+              refused = true;
+              throw failure(
+                "stale_observation",
+                "The windows changed while the batch was starting. Observe again.",
+              );
+            }
           if (sequence) {
             const state = await this.backend.state();
             if (state.focus !== record.focus)
@@ -417,12 +770,44 @@ export class DesktopController {
                 ? record.value.target.id
                 : (state.focusWindow ?? state.focus);
           }
-          for (const [index, step] of actions.entries()) {
+          for (const [index, prepared] of actions.entries()) {
+            // An earlier step may have moved the keyboard to an app that pastes differently.
+            const step =
+              batch && index > 0 && prepared.kind === "text"
+                ? await this.backend.prepareAction(placed[index]!)
+                : prepared;
             this.requireLease(grant, args.leaseId);
             if (admitted !== this.epoch)
               throw failure("lease_revoked", "Sequence control changed.");
             abort.signal.throwIfAborted();
-            if (sequence && index > 0) {
+            const before = batch
+              ? (await this.backend.quiet?.())?.count
+              : undefined;
+            if (batch && index > 0) {
+              const stop = (message: string) => {
+                refused = true;
+                return failure("stale_observation", message);
+              };
+              if ("x" in step) {
+                // The model chose this point from the first picture. It must still land on the same window.
+                const now = await this.backend.windows();
+                for (const at of ends(step)) {
+                  if (
+                    windowAt(now, ...at) !== windowAt(layout, ...at) ||
+                    (await under(...at)) !== beneath.get(at.join())
+                  )
+                    throw stop(
+                      "A window opened, closed or moved over the next point.",
+                    );
+                }
+              } else {
+                const state = await this.backend.state();
+                if ((state.focusWindow ?? state.focus) !== sequenceFocusWindow)
+                  throw stop("The keyboard moved to another window.");
+              }
+              this.requireLease(grant, args.leaseId);
+              abort.signal.throwIfAborted();
+            } else if (sequence && index > 0) {
               // Chromium/Firefox handle address-field focus asynchronously. This
               // bounded dispatch cadence is not an application-ready assertion.
               if (index === 1)
@@ -488,8 +873,32 @@ export class DesktopController {
               if (action.kind === "buttonUp")
                 this.heldButtons.delete(action.button);
               await this.persistHeld();
+              if ("x" in action && action.kind !== "hover") {
+                const end =
+                  action.kind === "drag"
+                    ? [action.toX, action.toY]
+                    : [action.x, action.y];
+                this.clicks.push({
+                  x: end[0]! + record.geometry.x,
+                  y: end[1]! + record.geometry.y,
+                  at: performance.now(),
+                });
+              }
               steps.push({ index, delivery: "dispatchedUnverified" });
-            } catch {
+            } catch (error) {
+              const known = error as { code?: string; delivery?: string };
+              if (
+                known.delivery === "notDispatched" &&
+                ["stale_observation", "invalid_request"].includes(
+                  known.code ?? "",
+                )
+              ) {
+                refused = true;
+                this.heldKeys = previouslyHeldKeys;
+                this.heldButtons = previouslyHeldButtons;
+                await this.persistHeld();
+                throw error;
+              }
               throw failure(
                 "outcome_unknown",
                 "Input may have been delivered. Observe before deciding what to do; do not replay automatically.",
@@ -497,6 +906,29 @@ export class DesktopController {
               );
             } finally {
               this.frame = undefined;
+            }
+            if (batch) {
+              const last = index === actions.length - 1,
+                most = batch[index]!.settleMs;
+              // The app reads typing and the next step in order, so plain text needs no
+              // wait. A line break may submit something, and does.
+              const typed = step.kind === "text" && !/[\r\n]/.test(step.text);
+              await this.settle(
+                before,
+                last
+                  ? { quiet: 250, first: 400, most: most ?? 3000 }
+                  : { quiet: 40, first: 40, most: most ?? (typed ? 0 : 1000) },
+                abort.signal,
+              );
+              // A click may hand the keyboard to the window it landed on.
+              if ("x" in step && !last) {
+                const state = await this.backend.state(),
+                  owner = state.focusWindow ?? state.focus;
+                // Who was there when the click was sent, not what it opened.
+                const clicked = windowAt(layout, ...ends(step)[0]!);
+                if (clicked?.split(",")[0] === String(owner))
+                  sequenceFocusWindow = owner;
+              }
             }
           }
           return {
@@ -519,7 +951,11 @@ export class DesktopController {
           finish();
           this.active = undefined;
           this.frame = undefined;
-          if (abort.signal.aborted || steps.length !== actions.length)
+          if (
+            abort.signal.aborted ||
+            (steps.length !== actions.length &&
+              !(refused && (batch || !sequence)))
+          )
             await this.fence().catch(() => {});
         }
       })
@@ -550,6 +986,7 @@ export class DesktopController {
       takeover: "input-control",
       input: "input-control",
       sequence: "input-control",
+      batch: "input-control",
       resize: "input-control",
       stop: "input-control",
       "recording.start": "recording-start",
@@ -558,6 +995,10 @@ export class DesktopController {
       "recording.stop": "recording-start",
       "recording.list": "recording-read",
       "recording.delete": "recording-delete",
+      "walkthrough.start": "recording-start",
+      "walkthrough.step": "recording-start",
+      "walkthrough.check": "recording-start",
+      "walkthrough.stop": "recording-start",
     };
     const scope = methods[request.method];
     if (scope && !grant.scopes.includes(scope))
@@ -590,6 +1031,22 @@ export class DesktopController {
     }
     const result = this.run(request, grant, admin);
     this.cache.set(key, { hash, result });
+    if (request.method === "batch" || request.method === "sequence")
+      // A repeated request gets its receipt back, not another copy of the pixels.
+      void result
+        .then((value) => {
+          const { observation, ...receipt } = value as Record<string, unknown>;
+          if (observation && this.cache.has(key))
+            this.cache.set(key, {
+              hash,
+              result: Promise.resolve({
+                ...receipt,
+                observationError:
+                  "This request already ran. Observe again for the current screen.",
+              }),
+            });
+        })
+        .catch(() => {});
     while (this.cache.size > 512)
       this.cache.delete(this.cache.keys().next().value!);
     return result;
@@ -636,7 +1093,11 @@ export class DesktopController {
       case "windows":
         return this.backend.windows();
       case "observe":
-        return this.observe(g, Target.parse(a.target ?? { kind: "display" }));
+        return this.observe(
+          g,
+          Target.parse(a.target ?? { kind: "display" }),
+          a.image as ImageRequest | undefined,
+        );
       case "presence.join":
         return this.presence.join(
           g,
@@ -752,6 +1213,77 @@ export class DesktopController {
           };
         }
       }
+      case "batch": {
+        if (this.backend.env.DISPLAY === "macos")
+          throw failure(
+            "unsupported",
+            "Shared-display batches currently require Linux X11. Use desktop_batch on this Mac.",
+          );
+        const steps = a.steps as BatchStep[];
+        const target = this.observations.get(a.observationId as string)?.value
+          .target;
+        let stopped: Stop | undefined,
+          completed = steps.length;
+        try {
+          await this.action(g, {
+            ...a,
+            action: steps[0]!.action,
+            batch: steps,
+          });
+        } catch (error) {
+          const e = error as Error & {
+            code?: string;
+            steps?: unknown[];
+            failedStepDelivery?: string;
+          };
+          // Nothing was sent: this is an ordinary refusal.
+          if (!e.steps?.length && e.failedStepDelivery !== "unknown") throw e;
+          completed = e.steps?.length ?? 0;
+          stopped = {
+            index: completed,
+            code: e.code ?? "outcome_unknown",
+            message: e.message,
+            delivery: e.failedStepDelivery ?? "unknown",
+          };
+        }
+        const held = this.lease?.id === a.leaseId;
+        const result = {
+          status: stopped ? "stopped" : "completed",
+          completed,
+          total: steps.length,
+          ...(stopped ? { stopped } : {}),
+          next: !stopped
+            ? "Check the observation for the result."
+            : (completed === steps.length
+                ? "Every step was sent, then control was interrupted."
+                : stopped.delivery === "notDispatched"
+                  ? `Step ${completed} was not sent. Continue from it using the new observation.`
+                  : `Step ${completed} may or may not have taken effect. Check the new observation first.`) +
+              " Never replay the batch." +
+              (held ? "" : " Control ended; acquire it again before acting."),
+        };
+        // The caller may have lost access while the steps ran, or during the capture.
+        const allowed = () => admin || this.authority.valid(g.id);
+        const withdrawn = {
+          ...result,
+          observationError: "Access was withdrawn; no picture is returned.",
+        };
+        if (!allowed()) return withdrawn;
+        try {
+          const observation = await this.observe(
+            g,
+            target ?? { kind: "display" },
+            a.image as ImageRequest | undefined,
+          );
+          return allowed() ? { ...result, observation } : withdrawn;
+        } catch {
+          return {
+            ...result,
+            observationError:
+              "Final capture failed; observe again before continuing.",
+          };
+        }
+      }
       case "input":
         return this.action(g, a);
       case "resize": {
@@ -837,6 +1369,176 @@ export class DesktopController {
         this.recorderGrant = g.id;
         return recording;
       }
+      case "walkthrough.start": {
+        if (this.backend.env.DISPLAY === "macos")
+          throw failure(
+            "unsupported",
+            "Walkthrough recording currently requires Linux X11.",
+          );
+        if (this.finishing)
+          throw failure(
+            "lease_conflict",
+            "The previous walkthrough is still being finished.",
+          );
+        if (this.walkthrough) {
+          // One that ended on its own (time or size limit) is closed before the next starts.
+          const { id, title } = this.walkthrough;
+          if (this.recorder.get(id).state === "recording")
+            throw failure(
+              "lease_conflict",
+              `A walkthrough is already recording${this.mayReadWalkthrough(g, admin) ? `: "${title}"` : ""}. If it is yours or was left behind, call walkthrough.stop with id ${id} to finish and keep it, then start again.`,
+            );
+          // If that fails it stays open, so its stop can be repeated.
+          await this.finishWalkthrough(id);
+        }
+        const recording = await this.recorder.start(
+          this.generation,
+          a.target as Target,
+          {
+            fps: a.fps as number,
+            maxBytes: a.maxBytes as number,
+            maxSeconds: a.maxSeconds as number,
+            idleMs: a.idleMs as number,
+            pointer: () => this.pointer(),
+            changes: async () => {
+              const now = await this.backend.quiet?.();
+              return now && `${now.helper ?? 0}:${now.count}`;
+            },
+          },
+        );
+        if (!admin && !this.authority.valid(g.id)) {
+          await this.recorder.stop(recording.id);
+          throw failure(
+            "permission_denied",
+            "Recording authority changed during startup.",
+          );
+        }
+        this.recorderGrant = g.id;
+        const frame = await this.capture(a.target as Target, {
+          format: "raw",
+        }).catch(async (error) => {
+          // Otherwise a recording nobody can name would block the next one.
+          await this.recorder.stop(recording.id);
+          await this.recorder.delete(recording.id).catch(() => {});
+          throw error;
+        });
+        this.walkthrough = {
+          id: recording.id,
+          title: a.title as string,
+          state: "recording",
+          createdAt: recording.createdAt,
+          durationSeconds: 0,
+          width: frame.geometry.width,
+          height: frame.geometry.height,
+          fps: recording.fps,
+          chapters: [],
+          summary: { steps: 0, passed: 0, failed: 0 },
+          judgedBy: "agent",
+        };
+        this.walkthroughGrant = g.id;
+        this.minChapterMs = a.minChapterMs as number;
+        // Written again at every chapter and at the end.
+        await this.saveWalkthrough(this.walkthrough).catch(() => {});
+        await writeFile(this.openMark(recording.id), "", { mode: 0o600 }).catch(
+          () => {},
+        );
+        return {
+          id: recording.id,
+          recording: true,
+          next: "Call walkthrough.step with a short title before each thing you do, walkthrough.check after looking at the result, and walkthrough.stop at the end. Pass this id to each.",
+        };
+      }
+      case "walkthrough.step":
+      case "walkthrough.check": {
+        const { walkthrough, recording } = this.requireWalkthrough(
+          a.id as string,
+        );
+        // Its marks are one agent's judgement, so nobody else may add or change any.
+        if (!admin && this.walkthroughGrant !== g.id)
+          throw failure(
+            "permission_denied",
+            "Only the one who started this walkthrough can mark it.",
+          );
+        const stillOpen = () => {
+          if (this.finishing || recording.state !== "recording")
+            throw failure(
+              "invalid_request",
+              "The recording has ended. Call walkthrough.stop to get the video.",
+            );
+        };
+        stillOpen();
+        const chapters = walkthrough.chapters;
+        const open = async (title: string) => {
+          await this.linger(walkthrough);
+          stillOpen();
+          if (chapters.length >= 200)
+            throw failure(
+              "invalid_request",
+              "A walkthrough holds 200 chapters.",
+            );
+          chapters.push({
+            index: chapters.length + 1,
+            title,
+            startSeconds: recording.durationSeconds,
+            endSeconds: recording.durationSeconds,
+            status: "step",
+          });
+          return chapters[chapters.length - 1]!;
+        };
+        let current: Chapter;
+        if (r.method === "walkthrough.step")
+          current = await open(a.title as string);
+        else {
+          if (a.chapter !== undefined && a.title !== undefined)
+            throw failure(
+              "invalid_request",
+              "Pass chapter to judge one, or title to add one, not both.",
+            );
+          // A titled check is its own chapter; an untitled one is the verdict on the current step.
+          const judged =
+            a.chapter !== undefined
+              ? chapters[(a.chapter as number) - 1]
+              : a.title || !chapters.length
+                ? await open((a.title as string | undefined) ?? "Check")
+                : chapters[chapters.length - 1];
+          if (!judged) throw failure("not_found", "No such chapter yet.");
+          current = judged;
+          current.status = a.passed ? "passed" : "failed";
+          if (a.note) current.note = a.note as string;
+        }
+        walkthrough.summary = summarize(chapters);
+        await this.saveWalkthrough(walkthrough);
+        return {
+          chapter: current.index,
+          title: current.title,
+          status: current.status,
+          atSeconds: current.startSeconds,
+        };
+      }
+      case "walkthrough.stop": {
+        // A copy in a directory of the caller's choosing is a way to read the video.
+        if (
+          a.directory !== undefined &&
+          !admin &&
+          !g.scopes.includes("recording-read")
+        )
+          throw failure("permission_denied", "Required scope: recording-read");
+        const readable = this.mayReadWalkthrough(g, admin);
+        const done = await this.finishWalkthrough(
+          a.id as string,
+          a.directory as string | undefined,
+          () => admin || this.authority.valid(g.id),
+        );
+        // Asked again: finishing takes a while, and access may have ended meanwhile.
+        if (readable && (admin || this.authority.valid(g.id))) return done;
+        const { id, state, durationSeconds } = done;
+        return {
+          id,
+          state,
+          durationSeconds,
+          next: "Finished and kept. Its chapters and files need recording-read.",
+        };
+      }
       case "recording.pause":
         return this.recorder.pause(z.string().parse(a.id));
       case "recording.resume":
@@ -845,8 +1547,16 @@ export class DesktopController {
         return this.recorder.stop(z.string().parse(a.id));
       case "recording.list":
         return this.recorder.list();
-      case "recording.delete":
-        return this.recorder.delete(z.string().parse(a.id));
+      case "recording.delete": {
+        const id = z.string().parse(a.id);
+        if (this.finishing && this.walkthrough?.id === id)
+          throw failure("lease_conflict", "The walkthrough is being finished.");
+        const deleted = await this.recorder.delete(id);
+        if (this.walkthrough?.id === id) this.walkthrough = undefined;
+        for (const extra of [".walkthrough.json", ".html", ".open"])
+          await unlink(join(this.directory, id + extra)).catch(() => {});
+        return deleted;
+      }
     }
     throw failure("unsupported", "Unsupported desktop operation.");
   }

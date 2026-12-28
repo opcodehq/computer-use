@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readFile } from "node:fs/promises";
+import { access, lstat, mkdir, open, readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -139,6 +139,13 @@ serve owns only the broker; exit never destroys an attached display.`);
         origin: values.origin,
         basePath: values["base-path"] ?? "",
       });
+      if (process.platform === "linux")
+        await access(config.helper, constants.X_OK).catch(() => {
+          throw failure(
+            "display_unavailable",
+            `The X11 helper is not at ${config.helper}. Run cu install --minimal, or pass --helper PATH to a prebuilt one.`,
+          );
+        });
       const path = registryPath(display),
         folder = dirname(path);
       await mkdir(folder, { recursive: true, mode: 0o700 });
@@ -333,6 +340,11 @@ serve owns only the broker; exit never destroys an attached display.`);
       import("@modelcontextprotocol/sdk/server/stdio.js"),
       import("@modelcontextprotocol/sdk/types.js"),
     ]);
+    // Ask the broker: a remote one may not run on the system this client does.
+    const macBroker = await call("health", {}).then(
+      (health) => /mac/i.test(String((health as { backend?: string }).backend)),
+      () => !values["credential-file"] && display === "macos",
+    );
     const methods = [
       "presence.list",
       "health",
@@ -346,15 +358,34 @@ serve owns only the broker; exit never destroys an attached display.`);
       "takeover",
       "input",
       "sequence",
+      "batch",
       "resize",
       "stop",
+      "walkthrough.start",
+      "walkthrough.step",
+      "walkthrough.check",
+      "walkthrough.stop",
       "recording.start",
       "recording.pause",
       "recording.resume",
       "recording.stop",
       "recording.list",
       "recording.delete",
-    ];
+    ].filter(
+      (method) =>
+        !macBroker ||
+        (method !== "batch" && !method.startsWith("walkthrough.")),
+    );
+    const walkthroughHelp = {
+      "walkthrough.start":
+        "Start recording a walkthrough video of the shared display or one window: a demo or test run a person can review instead of repeating it by hand. Give it a title that says what is being shown. First make the app or page fill the screen, so the video shows it and nothing else. Time you spend thinking is cut from the video. Then pass the id it returns to walkthrough_step, walkthrough_check and walkthrough_stop.",
+      "walkthrough.step":
+        "Begin a chapter in the walkthrough, timestamped at this moment. Call it just before each thing you do, with a short title in plain words, such as 'Open the weekly report'.",
+      "walkthrough.check":
+        "Record whether what you just saw on screen is right. Observe first, then report passed true or false honestly; a failed check is a useful result. Without a title it is the verdict on the current chapter; with a title it becomes its own chapter. note says what you saw.",
+      "walkthrough.stop":
+        "Finish the walkthrough. Returns the chapters with their times and the paths of three files: the video (chapters are also inside the MP4), a JSON chapter list, and a player page that shows the video beside its chapters. Pass directory to put copies somewhere the user can reach.",
+    };
     const reads = new Set([
       "presence.list",
       "health",
@@ -371,9 +402,19 @@ serve owns only the broker; exit never destroys an attached display.`);
     server.setRequestHandler(ListToolsRequestSchema, async () => ({
       tools: methods.map((method) => ({
         name: "computer_" + method.replaceAll(".", "_"),
-        description: reads.has(method)
-          ? `Read ${method} from the shared display. Observe returns actual pixels and metadata.`
-          : `${method} through the shared display controller. Input may change apps, files or send data; host authorization is required. Mutations require current lease and observation where applicable.`,
+        description:
+          method in walkthroughHelp
+            ? walkthroughHelp[method as keyof typeof walkthroughHelp]
+            : method === "observe"
+              ? "See the shared display. Returns pixels, an observationId and the size of the image; every x,y you send later is a pixel in that image." +
+                (macBroker
+                  ? ""
+                  : " For large screens pass image {maxEdge: 1280, format: 'jpeg'}: it is far smaller and coordinates still land exactly.")
+              : method === "batch"
+                ? "Run up to 24 known actions in one call and get the resulting screen back. Use this whenever the next actions are already decided, for example click a field, type, click the next field, type, click submit; or a single action when you want its result in the same turn. All points refer to the one observation. Each step waits for the screen to stop changing. It stops if a window appears over the next point or the keyboard moves elsewhere, and reports what completed; never replay a batch. Requires the current lease and observation."
+                : reads.has(method)
+                  ? `Read ${method} from the shared display. Observe returns actual pixels and metadata.`
+                  : `${method} through the shared display controller. Input may change apps, files or send data; host authorization is required. Mutations require current lease and observation where applicable.`,
         inputSchema: methodSchema(method) as {
           type: "object";
           properties?: Record<string, unknown>;
@@ -456,7 +497,7 @@ serve owns only the broker; exit never destroys an attached display.`);
         const captured =
           method === "observe"
             ? result
-            : method === "sequence"
+            : method === "sequence" || method === "batch"
               ? (result as { observation?: unknown }).observation
               : undefined;
         if (captured) {

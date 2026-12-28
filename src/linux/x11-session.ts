@@ -2,11 +2,16 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { performance } from "node:perf_hooks";
 import { failure } from "../desktop/protocol.js";
 
-/** One private framed pipe owned by the existing broker. A failed session stays
- * fenced until the broker is restarted; mutations are never replayed. */
+/** One private framed pipe owned by the existing broker. An interrupted request
+ * ends that helper, which releases what it held; the next request starts another.
+ * A corrupt or unresponsive session stays fenced until the broker is restarted.
+ * Mutations are never replayed either way. */
 export class X11Session {
   private child?: ChildProcessWithoutNullStreams;
+  /** How many helpers this session has started. */
+  starts = 0;
   private poisoned?: Error;
+  private ending?: Promise<void>;
   private serial = 0;
   private queued = 0;
   private tail: Promise<unknown> = Promise.resolve();
@@ -34,34 +39,63 @@ export class X11Session {
     const timer = setTimeout(() => child?.kill("SIGKILL"), 500);
     timer.unref();
   }
+  /** Stop this helper on request, without giving up on the display. */
+  private interrupt(error: Error) {
+    const child = this.child;
+    this.pending?.reject(error);
+    this.pending = undefined;
+    this.child = undefined;
+    this.buffered = Buffer.alloc(0);
+    this.expected = undefined;
+    this.chunks = [];
+    this.received = 0;
+    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    // The next helper waits for this one, so its releases always come first.
+    this.ending = new Promise<void>((resolve) => {
+      const timer = setTimeout(() => child.kill("SIGKILL"), 500);
+      child.once("exit", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+    child.kill("SIGTERM");
+  }
   close() {
     this.die(failure("service_closed", "X11 helper session closed."));
   }
   private start() {
     if (this.poisoned) throw this.poisoned;
     if (this.child) return;
+    this.starts++;
     const child = (this.child = spawn(this.helper, ["serve"], {
       env: this.env,
       stdio: "pipe",
     }));
     child.stderr.resume(); // Never forward native errors or user text into traces.
-    child.on("error", () =>
-      this.die(
-        failure(
-          "display_unavailable",
-          "X11 helper failed; restart the broker.",
+    child.on(
+      "error",
+      () =>
+        this.child === child &&
+        this.die(
+          failure(
+            "display_unavailable",
+            "X11 helper failed; restart the broker.",
+          ),
         ),
-      ),
     );
-    child.on("exit", () =>
-      this.die(
-        failure(
-          "display_unavailable",
-          "X11 helper exited; restart the broker before continuing.",
+    child.on(
+      "exit",
+      () =>
+        this.child === child &&
+        this.die(
+          failure(
+            "display_unavailable",
+            "X11 helper exited; restart the broker before continuing.",
+          ),
         ),
-      ),
     );
     child.stdout.on("data", (data: Buffer) => {
+      if (this.child !== child) return;
       let remaining = data;
       if (!this.expected) {
         const needed = 12 - this.buffered.length;
@@ -100,11 +134,21 @@ export class X11Session {
       this.pending = undefined;
       if (status)
         pending.reject(
-          failure(
-            "display_unavailable",
-            "Native operation failed. Observe before deciding whether to retry.",
-            "unknown",
-          ),
+          status === 4
+            ? failure(
+                "stale_observation",
+                "That window closed or is no longer visible. Observe again.",
+              )
+            : status === 5
+              ? failure(
+                  "invalid_request",
+                  "That key does not exist on this display's keyboard. Nothing was pressed.",
+                )
+              : failure(
+                  "display_unavailable",
+                  "Native operation failed. Observe before deciding whether to retry.",
+                  "unknown",
+                ),
         );
       else pending.resolve(payload);
     });
@@ -127,6 +171,8 @@ export class X11Session {
       .catch(() => {})
       .then(async () => {
         signal?.throwIfAborted();
+        await this.ending;
+        signal?.throwIfAborted();
         this.start();
         const id = ++this.serial,
           parts = args.map((a) => {
@@ -143,10 +189,10 @@ export class X11Session {
         const started = performance.now();
         let timer: ReturnType<typeof setTimeout> | undefined;
         const abort = () =>
-          this.die(
+          this.interrupt(
             failure(
               "cancelled",
-              "Native operation interrupted; restart the broker.",
+              "Native operation interrupted. Observe before continuing.",
               "unknown",
             ),
           );

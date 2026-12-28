@@ -20,6 +20,9 @@ Linux performance audit. Browser DOM and workflow replay measurements are separa
 - The clipboard owner remains alive to serve subsequent selection requests after
   reporting that the consumer requested text. This acknowledgement does not prove
   insertion. Unicode text is supported; clipboard contents are not preserved.
+- An interrupted request ends that helper, which releases what it held; the next
+  request starts a new one. A refused request (closed window, unknown key) leaves
+  the helper running. Corrupt framing and timeouts still fence until restart.
 - Held native keys/buttons are released on helper termination or pipe disconnect.
   The controller's recovery journal remains authoritative after uncertain delivery.
 - Legacy capture uses shared PPM validation/PNG code; its freshness comparison
@@ -68,6 +71,38 @@ step ran, overall delivery is `unknown`; inspect fresh state rather than replayi
 `finalObservation` requests a screenshot, not a wait for page loading. Failure of
 that final capture preserves the completed-step receipt and asks for a new capture.
 This first sequence implementation is Linux-only.
+
+## Batches
+
+`desktop-api call --method batch` runs 1 to 24 declared actions from one observation:
+
+```json
+{
+  "leaseId": "CURRENT_LEASE",
+  "observationId": "CURRENT_OBSERVATION",
+  "steps": [
+    { "action": { "kind": "click", "x": 210, "y": 96 } },
+    { "action": { "kind": "text", "text": "Ada" } },
+    { "action": { "kind": "click", "x": 210, "y": 300 }, "settleMs": 3000 }
+  ],
+  "image": { "maxEdge": 1280, "format": "jpeg" }
+}
+```
+
+Points are pixels in the observed image, including a scaled one. After each step
+the broker waits until the server reports 40 ms without drawing (250 ms after the
+last step), up to `settleMs`. An app that draws nothing costs 40 ms (400 ms at the
+end). This is evidence of a still screen, not proof the app has finished: a result
+that arrives later than that needs another observation. Without `libXdamage` the
+wait is a fixed pause of at most 150 ms.
+
+Before each point the window under it must be the one that was there when the batch
+began, and before each key or text the keyboard must be in the same window or one
+the batch clicked. Otherwise the batch stops with nothing sent for that step and
+control kept. Held keys, held buttons and launches are not accepted.
+
+`scripts/benchmark-linux-desktop.ts` times frames, drags and a five-field form, and
+checks each one against the fixture's own log.
 
 ## Reproduce the Firefox benchmark
 

@@ -7,6 +7,7 @@ import { BrowserDriver } from "../src/main/browser.js";
 const chrome = process.env.TEST_CHROME_PATH ?? "/usr/bin/google-chrome";
 (existsSync(chrome) ? test : test.skip)(
   "DOM route fills a real form, observes its result, and rejects stale refs",
+  { timeout: 30000 },
   async () => {
     const server = createServer((_req, res) => {
       res.setHeader("Content-Type", "text/html");

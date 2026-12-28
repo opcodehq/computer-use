@@ -314,7 +314,7 @@ export async function startDesktop(input: z.input<typeof Config>) {
         res.once("close", () => {
           if (
             !res.writableEnded &&
-            ["input", "sequence"].includes(request.method)
+            ["input", "sequence", "batch"].includes(request.method)
           )
             void controller.cancelGrantInput(grant.id).catch(() => {});
         });

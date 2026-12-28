@@ -39,7 +39,7 @@ try {
  const fresh=await tool.call({operation:'observe',pageId:reattached.tabs[0].id});assert.ok(fresh.nodes.some(n=>n.name==='Blocked target'));
  assert.equal(await page.locator('button').innerText(),'Blocked target','Reconnect must not replay a previous click');
  await tool.call({operation:'detach'});assert.equal(page.isClosed(),false);assert.equal((await context.cookies('https://example.com'))[0].value,'preserve-me');
- await assert.rejects(tool.call({operation:'observe',pageId}),/Open the session browser/);
+ await assert.rejects(tool.call({operation:'observe',pageId}),/session's own separate browser is not open/);
  const bridgeBundle=resolve('.context/browser-attach-bridge-test.mjs');
  await build({entryPoints:['scripts/benchmark-browser-bridge.ts'],outfile:bridgeBundle,bundle:true,packages:'external',platform:'node',format:'esm'});
  const bridge=spawn(process.execPath,[bridgeBundle,'--endpoint','http://127.0.0.1:'+port],{env:{...process.env,DISPLAY:'',WAYLAND_DISPLAY:''},stdio:['pipe','pipe','pipe']});

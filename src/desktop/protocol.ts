@@ -71,6 +71,25 @@ export const Action = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("focus"), windowId: z.number().int().positive() }),
 ]);
 export type Action = z.infer<typeof Action>;
+/** How an observation's image is delivered. Coordinates always refer to that image. */
+export const ImageRequest = z.object({
+  maxEdge: z.number().int().min(320).max(8192).optional(),
+  format: z.enum(["png", "jpeg"]).default("png"),
+});
+export type ImageRequest = z.infer<typeof ImageRequest>;
+/** Batch steps: complete gestures only, so nothing stays held between them. */
+export const BatchStep = z.object({
+  action: Action.refine(
+    (a) =>
+      !["keyDown", "keyUp", "buttonDown", "buttonUp", "launch"].includes(
+        a.kind,
+      ),
+    "Batches take complete actions, not held input or launches.",
+  ),
+  /** Longest wait for the screen to go still after this step. */
+  settleMs: z.number().int().min(0).max(5000).optional(),
+});
+export type BatchStep = z.infer<typeof BatchStep>;
 export const Request = z.object({
   id: z.string().min(1).max(128),
   method: z.string().min(1).max(64),
@@ -115,13 +134,18 @@ export interface Observation {
   capturedAt: string;
   capturedMonotonicMs: number;
   image: {
-    mimeType: "image/png";
+    mimeType: "image/png" | "image/jpeg";
     width: number;
     height: number;
     base64: string;
   };
   desktopBounds: { x: number; y: number; width: number; height: number };
-  imageToDesktop: { scaleX: 1; scaleY: 1; offsetX: number; offsetY: number };
+  imageToDesktop: {
+    scaleX: number;
+    scaleY: number;
+    offsetX: number;
+    offsetY: number;
+  };
   warnings: string[];
 }
 
@@ -148,7 +172,10 @@ export const methodArguments = {
   apps: z.object({}),
   windows: z.object({}),
   state: z.object({}),
-  observe: z.object({ target: Target.default({ kind: "display" }) }),
+  observe: z.object({
+    target: Target.default({ kind: "display" }),
+    image: ImageRequest.optional(),
+  }),
   "presence.join": z.object({
     name: z.string().trim().min(1).max(64).optional(),
     role: z.enum(["human", "agent"]).default("human"),
@@ -187,6 +214,12 @@ export const methodArguments = {
     submit: z.boolean().default(false),
     finalObservation: z.boolean().default(false),
   }),
+  batch: z.object({
+    leaseId,
+    observationId: z.string().min(1),
+    steps: z.array(BatchStep).min(1).max(24),
+    image: ImageRequest.optional(),
+  }),
   resize: z.object({
     leaseId,
     width: z.number().int().min(320).max(4096),
@@ -203,6 +236,35 @@ export const methodArguments = {
   "recording.stop": recordingId,
   "recording.delete": recordingId,
   "recording.list": z.object({}),
+  "walkthrough.start": z.object({
+    title: z.string().trim().min(1).max(160),
+    target: Target.default({ kind: "display" }),
+    fps: z.number().int().min(2).max(30).default(12),
+    maxSeconds: z.number().int().min(1).max(3600).default(600),
+    maxBytes: z.number().int().min(1000000).max(1073741824).default(200000000),
+    /** Still time kept before the video skips ahead. 0 keeps real time. */
+    idleMs: z.number().int().min(0).max(60000).default(800),
+    /** Short chapters hold their last picture this long, so a person can follow. */
+    minChapterMs: z.number().int().min(0).max(10000).default(1500),
+  }),
+  "walkthrough.step": z.object({
+    /** From walkthrough.start, so a late call cannot land in someone else's video. */
+    id: z.string().uuid(),
+    title: z.string().trim().min(1).max(160),
+  }),
+  "walkthrough.check": z.object({
+    id: z.string().uuid(),
+    /** The chapter being judged, as returned by walkthrough.step. Default: the newest. */
+    chapter: z.number().int().min(1).max(200).optional(),
+    passed: z.boolean(),
+    title: z.string().trim().min(1).max(160).optional(),
+    note: z.string().trim().max(400).optional(),
+  }),
+  "walkthrough.stop": z.object({
+    id: z.string().uuid(),
+    /** An existing private directory to copy the video, chapters and player into. */
+    directory: z.string().min(1).max(1024).optional(),
+  }),
 };
 export function methodSchema(method: string) {
   const schema = methodArguments[method as keyof typeof methodArguments];
